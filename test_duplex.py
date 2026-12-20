@@ -86,7 +86,60 @@ class DuplexTests(unittest.IsolatedAsyncioTestCase):
             await asyncio.to_thread(self.vc.stop_recording)
 
     def context(self, uid):
-        return SimpleNamespace(guild=self.guild, author=SimpleNamespace(id=uid), send=AsyncMock())
+        author = SimpleNamespace(id=uid, bot=False, name=f'user{uid}', display_name=f'User {uid}')
+        return SimpleNamespace(guild=self.guild, author=author, send=AsyncMock())
+
+    async def test_live_target_by_name_and_mention_through_chat(self):
+        await ari._join_channel(self.guild, self.channel, announce=False)
+        self.vc.channel.voice_states[3] = None
+        member = SimpleNamespace(id=3, bot=False, name='max', display_name='Макс Петров')
+        self.guild.fetch_member = AsyncMock(return_value=member)
+        msg = SimpleNamespace(guild=self.guild, author=self.context(2).author,
+                              mentions=[], _state=self.command_bot._connection)
+        with (patch.object(ari, 'bot', self.command_bot),
+              patch.object(msg._state, 'user', SimpleNamespace(id=99)),
+              patch.object(self.command_bot, 'dispatch'),
+              patch.object(ari.commands.Context, 'send', new_callable=AsyncMock) as send):
+            for target in ('макс ПЕТРОВ', 'Max', '<@3>', '<@!3>'):
+                msg.content = 'ari!live ' + target
+                await ari.on_message(msg)
+                self.assertIn('<@3>', send.call_args.args[0])
+                self.assertTrue(ari._requires_name(1, 2))
+                self.assertFalse(ari._requires_name(1, 3))
+                await ari.normal_cmd.callback(self.context(2))
+                self.assertEqual(ari._live_owner(1), 3)
+                await ari.normal_cmd.callback(self.context(3))
+            msg.content = 'ari!live <@99>'
+            msg.mentions = [msg._state.user]
+            await ari.on_message(msg)
+            self.llm.ask.assert_not_called()
+            self.assertIsNone(ari._live_owner(1))
+
+    async def test_live_target_ambiguity_bots_and_transfer(self):
+        await ari._join_channel(self.guild, self.channel, announce=False)
+        self.vc.channel.voice_states.update({3: None, 4: None, 5: None})
+        self.guild.get_member = lambda uid: SimpleNamespace(
+            id=uid, bot=uid == 5, display_name='Саша', name=f'member{uid}')
+        ctx = self.context(2)
+        await ari.live_cmd.callback(ctx)
+        for target in ('Саша', 'Саш', '<@5>', '<@6>'):
+            await ari.live_cmd.callback(ctx, participant=target)
+            self.assertEqual(ari._live_owner(1), 2)
+        await ari.live_cmd.callback(ctx, participant='<@4>')
+        self.assertEqual(ari._live_owner(1), 4)
+        await ari.on_voice_state_update(SimpleNamespace(id=4, guild=self.guild),
+                                        SimpleNamespace(channel=self.vc.channel), SimpleNamespace(channel=None))
+        self.assertIsNone(ari._live_owner(1))
+
+    async def test_live_target_leaves_while_fetching_member(self):
+        await ari._join_channel(self.guild, self.channel, announce=False)
+        self.vc.channel.voice_states[3] = None
+        async def fetch(uid):
+            self.vc.channel.voice_states.pop(uid)
+            return self.context(uid).author
+        self.guild.fetch_member = fetch
+        await ari.live_cmd.callback(self.context(2), participant='<@3>')
+        self.assertNotIn(1, ari.voice_modes)
 
     async def test_live_acknowledgement_keeps_recording_until_single_final_answer(self):
         with (patch.multiple(ari.config, LIVE_BACKCHANNELS=True, SILENCE_LIMIT_SEC=.8,

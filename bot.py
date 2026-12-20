@@ -137,7 +137,7 @@ async def on_ready():
 async def on_message(message: discord.Message):
     if message.author.bot:
         return
-    if bot.user in message.mentions:
+    if bot.user in message.mentions and not re.match(r"^ari!live(?:\s|$)", message.content):
         content = message.content.replace(f"<@{bot.user.id}>", "").strip()
         if content:
             status = _voice_status_text(message.author if isinstance(message.author, discord.Member) else None)
@@ -566,7 +566,36 @@ async def leave_cmd(ctx: commands.Context):
     await ctx.send("Отключился.")
 
 
-async def _voice_mode_command(ctx: commands.Context, action: str):
+async def _live_target(ctx, channel, participant: str) -> int:
+    """Только участники текущего канала. По имени требуется однозначное совпадение."""
+    mention = re.fullmatch(r"<@!?(\d+)>", participant)
+    target_id = int(mention[1]) if mention else None
+    query = participant.casefold()
+    matches = []
+    for uid in tuple(channel.voice_states):
+        if uid == bot.user.id or (target_id is not None and uid != target_id):
+            continue
+        member = ctx.author if uid == ctx.author.id else ctx.guild.get_member(uid)
+        if member is None:
+            try:
+                member = await ctx.guild.fetch_member(uid)
+            except discord.NotFound:
+                continue
+            except discord.HTTPException as exc:
+                raise ValueError("Не удалось проверить участников. Попробуй ещё раз с @упоминанием.") from exc
+        if member.bot:
+            continue
+        names = (member.display_name, member.name, getattr(member, "global_name", None))
+        if target_id is not None or any(name and name.casefold() == query for name in names):
+            matches.append(uid)
+    if not matches:
+        raise ValueError("Не нашла такого участника в моём голосовом канале. Укажи точное имя или @упоминание.")
+    if len(matches) > 1:
+        raise ValueError("В канале несколько участников с таким именем. Выбери нужного через @упоминание.")
+    return matches[0]
+
+
+async def _voice_mode_command(ctx: commands.Context, action: str, participant: str = ""):
     if ctx.guild is None:
         await ctx.send("Эта команда работает в чате сервера.")
         return
@@ -576,11 +605,25 @@ async def _voice_mode_command(ctx: commands.Context, action: str):
         await ctx.send("Сначала позови меня в голосовой канал командой `ari!join`.")
         return
     uid = ctx.author.id
-    if uid not in speaker.vc.channel.voice_states:
+    channel = speaker.vc.channel
+    if uid not in channel.voice_states:
         await ctx.send("Зайди в тот же голосовой канал, где я сейчас.")
         return
 
     owner = _live_owner(guild_id)
+    target = uid
+    if action == "live" and participant and owner in (None, uid):
+        try:
+            target = await _live_target(ctx, channel, participant)
+        except ValueError as exc:
+            await ctx.send(str(exc))
+            return
+        # Пока Discord отдавал данные участника, канал или владелец могли измениться.
+        if (speakers.get(guild_id) is not speaker or not speaker.vc.is_connected()
+                or speaker.vc.channel != channel or uid not in channel.voice_states
+                or target not in channel.voice_states or _live_owner(guild_id) != owner):
+            await ctx.send("Состав канала или режим изменился. Проверь `ari!mode` и повтори команду.")
+            return
     if action == "mode":
         if owner is not None:
             message = f"**Live**. Без имени отвечаю только <@{owner}>. Остальные могут позвать меня по имени."
@@ -590,11 +633,13 @@ async def _voice_mode_command(ctx: commands.Context, action: str):
             message = "Сейчас все могут говорить без имени. Чтобы включить обращение по имени, введи `ari!normal`."
     elif owner is not None and owner != uid:
         message = (f"Сейчас в **Live** общаюсь с <@{owner}>. Ты можешь позвать меня по имени. "
-                   "Завершить Live может тот, кто его включил.")
+                   "Завершить Live может выбранный собеседник.")
     elif action == "live":
-        voice_modes[guild_id] = uid
-        message = ("**Live** включён. Теперь ты можешь говорить со мной без имени. "
-                   "Остальным нужно позвать меня по имени. Для выхода введи `ari!normal`.")
+        if owner is not None and owner != target:
+            speaker.cancel_backchannel()
+        voice_modes[guild_id] = target
+        message = (f"**Live** включён для <@{target}>. Остальным нужно позвать меня по имени. "
+                   "Для выхода выбранный собеседник может ввести `ari!normal`.")
     else:
         voice_modes[guild_id] = None
         speaker.cancel_backchannel()
@@ -603,9 +648,9 @@ async def _voice_mode_command(ctx: commands.Context, action: str):
 
 
 @bot.command(name="live")
-async def live_cmd(ctx: commands.Context):
-    """Разговаривать с Ари без имени в текущем голосовом канале."""
-    await _voice_mode_command(ctx, "live")
+async def live_cmd(ctx: commands.Context, *, participant: str = ""):
+    """Включить Live для себя или участника канала по имени или @упоминанию."""
+    await _voice_mode_command(ctx, "live", participant.strip())
 
 
 @bot.command(name="normal")
