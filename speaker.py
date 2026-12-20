@@ -4,6 +4,7 @@
 
 import asyncio
 import io
+import threading
 import time
 
 import discord
@@ -36,8 +37,16 @@ class _RawPCM(discord.AudioSource):
         lead_silence = b"\x00" * int(48000 * 2 * 2 * self.LEAD_SILENCE_MS / 1000)
         trail_silence = b"\x00" * int(48000 * 2 * 2 * self.TRAIL_SILENCE_MS / 1000)
         self._buf = io.BytesIO(lead_silence + pcm + trail_silence)
+        self._cancelled = threading.Event()
+
+    def cancel(self):
+        # В fix/voice-rec-2 VoiceClient.stop() останавливает ещё и запись.
+        # EOF завершает только AudioPlayer, включая его штатный callback.
+        self._cancelled.set()
 
     def read(self) -> bytes:
+        if self._cancelled.is_set():
+            return b""
         chunk = self._buf.read(self.FRAME_BYTES)
         if not chunk:
             return b""  # реальный конец потока
@@ -59,7 +68,8 @@ class Speaker:
         self.vc = vc
         self.loop = loop
         self.queue: asyncio.Queue = asyncio.Queue()
-        self.speaking = False
+        self._playback: tuple[_RawPCM, asyncio.Event] | None = None
+        self._closed = False
         self._epoch = 0
         self._synthesizing = 0
         self._tts_requests = set()
@@ -71,30 +81,31 @@ class Speaker:
         self._worker_task = loop.create_task(self._worker())
 
     @property
+    def speaking(self) -> bool:
+        return self._playback is not None
+
+    @property
     def busy(self) -> bool:
         return self.speaking or self._synthesizing > 0 or not self.queue.empty()
 
     async def say(self, sentence: str):
-        await self.queue.put(sentence)
+        if not self._closed:
+            await self.queue.put(sentence)
 
     def say_threadsafe(self, sentence: str):
+        if self._closed:
+            return
         request = request_control.current.get()
         epoch = self._epoch
 
         async def enqueue():
             if epoch == self._epoch and (request is None or not request.cancelled.is_set()):
-                await self.queue.put(sentence)
+                await self.say(sentence)
 
         asyncio.run_coroutine_threadsafe(enqueue(), self.loop)
 
     async def interrupt(self):
-        """Барж-ин: очистить очередь и оборвать текущее воспроизведение.
-
-        vc.stop() в этой экспериментальной ветке py-cord иногда зависает
-        насмерть (похоже на тот же баг DAVE-rekey) — вызванный синхронно
-        из корутины, он тогда блокирует ВЕСЬ event loop бота целиком, а не
-        только голос. Уносим его в отдельный поток и ограничиваем таймаутом,
-        чтобы зависший stop() не парализовал бота полностью."""
+        """Отменить синтез и остановить только исходящий звук."""
         self._epoch += 1
         for request in tuple(self._tts_requests):
             request.cancel()
@@ -104,17 +115,28 @@ class Speaker:
                 self.queue.task_done()
             except asyncio.QueueEmpty:
                 break
-        # Сохраняем задачу до получения результата: отмена asyncio.to_thread
-        # сама по себе не останавливает Python-поток.
-        if self.vc.is_playing():
+        if self._playback is not None:
+            source, done = self._playback
+            source.cancel()
+            # Обычно EOF считывается на следующем 20-мс кадре. При пропаже
+            # callback не задерживаем новый ответ до конца старой записи.
             try:
-                await asyncio.wait_for(asyncio.to_thread(self.vc.stop), timeout=5.0)
+                await asyncio.wait_for(done.wait(), timeout=0.5)
             except asyncio.TimeoutError:
-                print("[speaker] vc.stop() завис (>5с) — пропускаю, event loop не блокирован.")
+                print("[speaker] Нет подтверждения остановки проигрывателя.")
+                done.set()
 
     async def close(self):
+        # В Python 3.10 wait_for может вернуть готовый результат при
+        # одновременной отмене. В этом случае worker сам выйдет из цикла.
+        self._closed = True
         await self.interrupt()
-        self._worker_task.cancel()
+        tasks = [self._worker_task]
+        if self._prefetch_task is not None:
+            tasks.append(self._prefetch_task)
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
 
     async def _synthesize(self, sentence: str, epoch=None) -> bytes:
         if epoch is not None and epoch != self._epoch:
@@ -137,7 +159,7 @@ class Speaker:
             self.queue.task_done()
 
     async def _worker(self):
-        while True:
+        while not self._closed:
             epoch = self._epoch
             try:
                 if self._prefetch_task is not None:
@@ -148,10 +170,7 @@ class Speaker:
                     sentence = self._prefetch_sentence
                     epoch = self._prefetch_epoch
                     self._prefetch_task = None
-                    try:
-                        pcm = await task
-                    except asyncio.CancelledError:
-                        continue  # оборвано барж-ином (interrupt()) — просто пропускаем
+                    pcm = await task
                 else:
                     sentence = await self.queue.get()
                     epoch = self._epoch
@@ -166,7 +185,6 @@ class Speaker:
                 # а голос замолкал навсегда до перезапуска процесса, без
                 # единой строки в логе. Теперь пропускаем только эту фразу.
                 print(f"[speaker] Ошибка синтеза: {e!r}")
-                self.speaking = False
                 continue
 
             try:
@@ -185,14 +203,14 @@ class Speaker:
                         print(f"[speaker] Ошибка воспроизведения: {err}")
                     self.loop.call_soon_threadsafe(_done.set)
 
-                self.speaking = True
+                # Регистрируем источник до передачи в поток: прерывание
+                # возможно, даже если vc.play() ещё не успел вернуться.
+                source = _RawPCM(pcm)
+                self._playback = (source, done)
                 print(f"[play start] {sentence}")
-                # vc.play(), как и vc.stop() (см. interrupt()), в этой ветке
-                # py-cord иногда зависает насмерть — уносим в поток с
-                # таймаутом, чтобы не заморозить весь event loop бота.
                 try:
                     await asyncio.wait_for(
-                        asyncio.to_thread(self.vc.play, _RawPCM(pcm), after=_after), timeout=5.0
+                        asyncio.to_thread(self.vc.play, source, after=_after), timeout=5.0
                     )
                 except asyncio.TimeoutError:
                     print("[speaker] vc.play() завис (>5с) — пропускаю фразу.")
@@ -202,7 +220,7 @@ class Speaker:
                 # (LLM успела сгенерировать её заранее), начинаем синтезировать
                 # её прямо сейчас, параллельно с воспроизведением, а не после.
                 try:
-                    next_sentence = self.queue.get_nowait()
+                    next_sentence = self.queue.get_nowait() if epoch == self._epoch else None
                 except asyncio.QueueEmpty:
                     next_sentence = None
                 if next_sentence is not None:
@@ -213,11 +231,15 @@ class Speaker:
                 duration = len(pcm) / (48000 * 2 * 2)
                 try:
                     await asyncio.wait_for(done.wait(), timeout=duration + 10.0)
-                    print(f"[play finished] {sentence}")
+                    result = "finished" if epoch == self._epoch else "interrupted"
+                    print(f"[play {result}] {sentence}")
                 except asyncio.TimeoutError:
                     print("[speaker] Нет сигнала завершения воспроизведения — останавливаю фразу.")
-                    await asyncio.wait_for(asyncio.to_thread(self.vc.stop), timeout=5.0)
             except Exception as e:
                 print(f"[speaker] Ошибка синтеза/воспроизведения: {e!r}")
             finally:
-                self.speaking = False
+                if self._playback is not None:
+                    # Срабатывает и при таймауте: поток vc.play может
+                    # вернуться позже, когда уже обрабатывается новый запрос.
+                    self._playback[0].cancel()
+                    self._playback = None

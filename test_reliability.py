@@ -342,14 +342,39 @@ class SpeakerTests(unittest.IsolatedAsyncioTestCase):
     async def test_missing_callback_stops_playback_and_recovers(self):
         original = asyncio.wait_for
         async def short_wait(awaitable, timeout):
-            # Only shorten playback completion, not the native play/stop calls.
+            # Only shorten playback completion, not the native play call.
             return await original(awaitable, .02 if timeout > 9 else timeout)
         with patch.object(self.module.asyncio, 'wait_for', short_wait):
             await self.speaker.say('first')
             await asyncio.sleep(.1)
-            self.assertTrue(self.vc.stop.called)
+            self.assertEqual(self.vc.play.call_args.args[0].read(), b'')
+            self.vc.stop.assert_not_called()
             self.assertFalse(self.speaker.speaking)
             self.assertFalse(self.speaker._worker_task.done())
+
+    async def test_interrupt_during_play_start_cannot_leak_audio_or_consume_new_reply(self):
+        started, release, played = threading.Event(), threading.Event(), threading.Event()
+        frames = []
+        def play(source, after):
+            if not started.is_set():
+                started.set()
+                release.wait(2)
+            frames.append(source.read())
+            after(None)
+            if len(frames) == 2:
+                played.set()
+        self.vc.play.side_effect = play
+        await self.speaker.say('old')
+        self.assertTrue(await asyncio.to_thread(started.wait, 1))
+        cancellation = asyncio.create_task(self.speaker.interrupt())
+        await asyncio.sleep(0)
+        await self.speaker.say('new')
+        release.set()
+        await cancellation
+        self.assertTrue(await asyncio.to_thread(played.wait, 1))
+        self.assertEqual(frames[0], b'')
+        self.assertEqual(len(frames[1]), 3840)
+        self.vc.stop.assert_not_called()
 
     async def test_interrupt_discards_synthesis_already_in_progress(self):
         started, release = asyncio.Event(), asyncio.Event()
@@ -371,6 +396,30 @@ class SpeakerTests(unittest.IsolatedAsyncioTestCase):
         await self.speaker.interrupt()
         await asyncio.sleep(.02)
         self.vc.play.assert_not_called()
+        self.assertTrue(self.speaker.queue.empty())
+
+    async def test_close_during_playback_completion_cannot_wait_for_more_speech(self):
+        original = asyncio.wait_for
+        finishing = asyncio.Event()
+        async def simultaneous_completion(awaitable, timeout):
+            if timeout <= 9:
+                return await original(awaitable, timeout)
+            await awaitable
+            finishing.set()
+            try:
+                await asyncio.Future()
+            except asyncio.CancelledError:
+                # Python 3.10 wait_for returns the completed result in this race.
+                return True
+        self.vc.play.side_effect = lambda source, after: after(None)
+        with patch.object(self.module.asyncio, 'wait_for', simultaneous_completion):
+            await self.speaker.say('last')
+            await original(finishing.wait(), 1)
+            await original(self.speaker.close(), 1)
+        self.assertTrue(self.speaker._worker_task.done())
+        self.speaker.say_threadsafe('late')
+        await self.speaker.say('late')
+        await asyncio.sleep(0)
         self.assertTrue(self.speaker.queue.empty())
 
     async def test_interrupt_cancels_blocking_synth_and_allows_new_reply(self):

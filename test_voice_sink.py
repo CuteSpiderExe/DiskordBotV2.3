@@ -45,9 +45,10 @@ class VoiceSinkTests(unittest.IsolatedAsyncioTestCase):
             self.results.append((uid, pcm))
 
         self.sink = voice_sink.VoiceSink(asyncio.get_running_loop(), received,
-                                        lambda: self.playing)
+                                        lambda: self.playing, bot_id=99)
         self.speech = b'\x01\x00' * 320
         self.quiet = b'\x02\x00' * 320
+        self.packet = SimpleNamespace(pcm=b'\x01\x00' * 1920)
 
     async def asyncTearDown(self):
         self.sink.cleanup()
@@ -93,15 +94,76 @@ class VoiceSinkTests(unittest.IsolatedAsyncioTestCase):
         await self.drain()
         self.assertEqual(self.results, [(1, self.speech * 2)])
 
-    async def test_playback_flushes_accepted_phrase_and_discards_new_audio(self):
+    async def test_half_duplex_flushes_accepted_phrase_and_discards_playback(self):
+        self.sink.full_duplex = False
         for _ in range(2):
             self.sink._accept_frame(1, self.speech, 0)
         self.playing = True
-        self.sink._handle(SimpleNamespace(pcm=b'\x01\x00' * 1920), 1)
-        self.sink._pause_capture()
+        self.sink.write(self.packet, 1)
         await self.drain()
         self.assertEqual(self.results, [(1, self.speech * 2)])
         self.assertFalse(self.sink.vads)
+
+    async def test_playback_boundaries_preserve_frames_and_vad_state(self):
+        self.sink.write(self.packet, 1)
+        vad = self.sink.vads[1]
+        self.playing = True
+        for _ in range(2):
+            self.sink.write(self.packet, 1)
+            self.sink.write(self.packet, SimpleNamespace(id=2))
+        # watchdog must not flush either speaker just because Ari is talking.
+        await asyncio.sleep(.15)
+        self.assertFalse(self.results)
+        self.playing = False
+        self.sink.write(self.packet, 1)
+        self.assertIs(self.sink.vads[1], vad)
+        self.sink._expire(float('inf'))
+        await self.drain()
+        self.assertEqual(self.results, [(1, self.speech * 4), (2, self.speech * 2)])
+
+    async def test_watchdog_delivers_during_playback_without_more_packets(self):
+        self.playing = True
+        with patch.object(voice_sink.config, 'SILENCE_LIMIT_SEC', .03):
+            for _ in range(2):
+                self.sink.write(self.packet, 1)
+            await asyncio.sleep(.23)
+        self.assertEqual(self.results, [(1, self.speech * 2)])
+
+    async def test_delayed_packets_do_not_split_name_from_question(self):
+        self.playing = True
+        quiet = SimpleNamespace(pcm=b'\x02\x00' * 1920)
+        # 700 ms of silence delivered over 1.12 s by a slow audio thread.
+        packets = [self.packet] * 2 + [quiet] * 35 + [self.packet] * 2
+        clock = SimpleNamespace(monotonic=lambda: now)
+        with patch.object(voice_sink, 'time', clock):
+            for i, packet in enumerate(packets):
+                now = i * .032
+                self.sink.write(packet, 1)
+            self.sink._expire(now + 1.01)
+        await self.drain()
+        expected = self.speech * 2 + self.quiet * 35 + self.speech * 2
+        self.assertEqual(self.results, [(1, expected)])
+
+    async def test_buffered_silence_and_missing_packets_both_end_phrases(self):
+        self.playing = True
+        quiet = b'\x02\x00' * 1920
+        # Buffered audio arriving in a single batch still has a real pause.
+        pcm = self.packet.pcm * 2 + quiet * 50 + self.packet.pcm * 2 + quiet * 30
+        with patch.object(voice_sink, 'time', SimpleNamespace(monotonic=lambda: 10)):
+            self.sink.write(SimpleNamespace(pcm=pcm), 1)
+        self.sink._expire(10.39)
+        await self.drain()
+        self.assertEqual(self.results, [(1, self.speech * 2 + self.quiet * 50)])
+        self.sink._expire(10.41)
+        await self.drain()
+        self.assertEqual(self.results[1:], [(1, self.speech * 2 + self.quiet * 30)])
+
+    async def test_bot_and_unknown_sources_do_not_reach_vad(self):
+        self.playing = True
+        for user in (99, SimpleNamespace(id=99), SimpleNamespace(id=42, bot=True), None):
+            self.sink.write(self.packet, user)
+        self.assertFalse(self.sink.vads)
+        self.assertFalse(self.sink.buffers)
 
     async def test_packet_fragments_are_processed_as_complete_frames(self):
         # Four 10 ms stereo packets become two 20 ms mono VAD frames.
@@ -112,20 +174,29 @@ class VoiceSinkTests(unittest.IsolatedAsyncioTestCase):
         await self.drain()
         self.assertEqual(self.results, [(1, self.speech * 2)])
 
-    async def test_bot_callback_allows_synthesis_but_blocks_playback(self):
+    async def test_factory_binds_mode_and_bot_id_to_current_session(self):
         # Load only the factory: importing bot.py would load models/connectors.
         tree = ast.parse(Path('bot.py').read_text(encoding='utf-8'))
         factory = next(n for n in tree.body if isinstance(n, ast.FunctionDef)
                        and n.name == '_make_sink')
         sp = SimpleNamespace(busy=True, speaking=False)
+        from unittest.mock import AsyncMock
+        handler = AsyncMock()
         scope = dict(discord=SimpleNamespace(Guild=object),
-                     speakers={1: sp}, bot=SimpleNamespace(loop=None),
-                     VoiceSink=lambda loop, callback, playing: playing)
+                     speakers={1: sp}, config=SimpleNamespace(VOICE_FULL_DUPLEX=True),
+                     bot=SimpleNamespace(loop=asyncio.get_running_loop(), user=SimpleNamespace(id=99)),
+                     VoiceSink=voice_sink.VoiceSink, handle_utterance=handler)
         exec(compile(ast.Module(body=[factory], type_ignores=[]), 'bot.py', 'exec'), scope)
-        playing = scope['_make_sink'](SimpleNamespace(id=1))
-        self.assertFalse(playing())
+        sink = scope['_make_sink'](SimpleNamespace(id=1))
+        self.addCleanup(sink.cleanup)
+        self.assertFalse(sink.is_bot_speaking())
         sp.speaking = True
-        self.assertTrue(playing())
+        self.assertTrue(sink.is_bot_speaking())
+        self.assertTrue(sink.full_duplex)
+        self.assertEqual(sink.bot_id, 99)
+        scope['speakers'].clear()
+        await sink.on_utterance(1, b'stale')
+        handler.assert_not_awaited()
 
     async def test_sing_command_queues_one_song_and_respects_busy(self):
         from unittest.mock import AsyncMock

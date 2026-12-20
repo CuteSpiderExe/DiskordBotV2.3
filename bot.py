@@ -11,8 +11,8 @@
 
 Поток голосового ответа:
   голос -> VAD -> фраза -> Whisper -> полный ответ Ollama ->
-  единый синтез TTS -> Discord. Пока бот говорит, входящий звук не обрабатывается (полный
-  дуплекс ломает расшифровку DAVE в этой ветке py-cord) — барж-ина нет.
+  единый синтез TTS -> Discord. При полном дуплексе приём продолжается
+  во время воспроизведения. Прерываем ответ после проверки обращения.
 """
 
 import asyncio
@@ -45,8 +45,8 @@ bot = commands.Bot(command_prefix="ari!", intents=intents)
 
 # guild_id -> Speaker
 speakers: dict[int, Speaker] = {}
-# guild_id -> должна ли запись продолжаться (для авто-восстановления после сбоя)
-voice_sessions: dict[int, bool] = {}
+# guild_id -> задача приёма в текущем подключении, создаётся только по ari!join
+voice_sessions: dict[int, asyncio.Task] = {}
 # guild_id -> лок, чтобы две фразы подряд не обрабатывались параллельно (гонка в memory/LLM-стриме)
 utterance_locks: dict[int, asyncio.Lock] = {}
 # guild_id -> когда последний раз кто-то (пользователь или бот) говорил
@@ -63,20 +63,6 @@ _joining_guilds: set[int] = set()
 
 def _touch_activity(guild_id: int):
     last_activity[guild_id] = time.monotonic()
-
-
-async def _vc_call(func, *args, timeout: float = 5.0, label: str = "") -> bool:
-    """Вызывает синхронный метод discord.VoiceClient (start_recording,
-    stop_recording и т.п.) в отдельном потоке с таймаутом. В этой
-    экспериментальной ветке py-cord такие вызовы иногда зависают насмерть
-    (похоже на баг DAVE-rekey) — вызванные напрямую из корутины, они тогда
-    блокируют весь event loop бота целиком, а не только голос."""
-    try:
-        await asyncio.wait_for(asyncio.to_thread(func, *args), timeout=timeout)
-        return True
-    except asyncio.TimeoutError:
-        print(f"[voice] {label or getattr(func, '__name__', func)}() завис (>{timeout:.0f}с) — пропускаю.")
-        return False
 
 
 def _voice_status_text(member: discord.Member | None) -> str:
@@ -192,7 +178,7 @@ async def _process_utterance(guild_id: int, uid: int, pcm16k: bytes):
     t0 = time.monotonic()
     text = await asyncio.to_thread(stt.transcribe_pcm16, pcm16k)
     t1 = time.monotonic()
-    if not text or len(text) < 2:
+    if not text or len(text) < 2 or speakers.get(guild_id) is not speaker:
         return
     print(f"[{time.strftime('%H:%M:%S')}] [user {uid}] {text}  (STT: {t1 - t0:.1f}с)")
 
@@ -208,6 +194,8 @@ async def _process_utterance(guild_id: int, uid: int, pcm16k: bytes):
     conversation_languages[guild_id] = language
     # Принятый новый вопрос заменяет устаревшую озвучку, включая синтез.
     await speaker.interrupt()
+    if speakers.get(guild_id) is not speaker:
+        return
     if _is_singing_request(text):
         if config.TTS_ENGINE != "qwen":
             await speaker.say("Напевная подача доступна с голосом Qwen.")
@@ -293,6 +281,7 @@ async def _process_utterance_safe(guild_id: int, uid: int, pcm16k: bytes):
     """Обёртка с таймаутом: если STT или Ollama зависнут (сеть, нехватка
     VRAM и т.п.) без исключения, лок на гильдию иначе не освободится никогда
     и бот молча перестанет отвечать до перезапуска."""
+    speaker = speakers.get(guild_id)
     request = request_control.Request()
     token = request_control.current.set(request)
     try:
@@ -301,8 +290,7 @@ async def _process_utterance_safe(guild_id: int, uid: int, pcm16k: bytes):
         )
     except asyncio.TimeoutError:
         request.cancel()
-        speaker = speakers.get(guild_id)
-        if speaker:
+        if speaker and speakers.get(guild_id) is speaker:
             await speaker.interrupt()
         print(f"[voice] Обработка фразы зависла (>{config.OLLAMA_TIMEOUT_SEC + 15:.0f}с), пропускаю.")
     except Exception as e:
@@ -366,42 +354,61 @@ async def idle_watcher(guild: discord.Guild):
         _touch_activity(guild_id)
 
 
-def make_after_recording(guild: discord.Guild):
-    """Колбэк остановки записи: перезапускает её после аварийного сбоя
-    (известный баг DAVE-rekey в этой ветке py-cord), но не после ari!leave."""
-
-    async def _after(*args):
-        exc = next((a for a in args if isinstance(a, BaseException)), None)
-        if exc:
-            print(f"[voice] Запись прервалась: {exc!r}")
-        if not voice_sessions.get(guild.id):
-            return
-        vc = guild.voice_client
-        if vc and vc.is_connected() and not vc.is_recording():
-            try:
-                if await _vc_call(
-                    vc.start_recording, _make_sink(guild), make_after_recording(guild),
-                    label="start_recording",
-                ):
-                    print("[voice] Запись автоматически перезапущена.")
-            except Exception as e:
-                print(f"[voice] Не удалось перезапустить запись: {e}")
-
-    return _after
-
-
 def _make_sink(guild: discord.Guild) -> VoiceSink:
     guild_id = guild.id
+    speaker = speakers[guild_id]
 
     async def on_utt(uid: int, pcm: bytes):
-        await handle_utterance(guild_id, uid, pcm)
+        if speakers.get(guild_id) is speaker:
+            await handle_utterance(guild_id, uid, pcm)
 
-    def bot_speaking() -> bool:
-        sp = speakers.get(guild_id)
-        return sp.speaking if sp else False
+    return VoiceSink(bot.loop, on_utt, lambda: speaker.speaking,
+                     bot_id=bot.user.id, full_duplex=config.VOICE_FULL_DUPLEX)
 
-    sink = VoiceSink(bot.loop, on_utt, bot_speaking)
-    return sink
+
+async def _receive_voice(guild: discord.Guild, speaker: Speaker, ready: asyncio.Event):
+    """Следить за приёмом только в этом подключении.
+
+    В fix/voice-rec-2 callback записи пропускается при пустых args.
+    Проверяем is_recording(), в том числе во время воспроизведения.
+    """
+    vc = speaker.vc
+    sink = None
+    try:
+        while speakers.get(guild.id) is speaker:
+            if vc.is_connected() and not vc.is_recording():
+                if sink is not None:
+                    sink.cleanup()
+                sink = _make_sink(guild)
+                try:
+                    # Один вызов за раз. Даже при долгом старте не создаём
+                    # второй поток записи, пока первый ещё запускается.
+                    await asyncio.to_thread(sink.start_recording, vc)
+                except Exception as e:
+                    sink.cleanup()
+                    print(f"[voice] Не удалось включить приём: {e!r}")
+                else:
+                    if vc.is_recording():
+                        state = "восстановлен" if ready.is_set() else "запущен"
+                        mode = "full" if sink.full_duplex else "half"
+                        print(f"[voice] Приём {state}, duplex={mode}")
+                        ready.set()
+            await asyncio.sleep(1)
+    finally:
+        if sink is not None:
+            sink.cleanup()
+
+
+async def _end_voice_session(guild_id: int):
+    pending_utterances.pop(guild_id, None)
+    speaker = speakers.pop(guild_id, None)
+    tasks = (voice_sessions.pop(guild_id, None), idle_tasks.pop(guild_id, None))
+    for task in tasks:
+        if task:
+            task.cancel()
+    if speaker:
+        await speaker.close()
+    await asyncio.gather(*(task for task in tasks if task), return_exceptions=True)
 
 
 async def _join_channel(
@@ -412,12 +419,7 @@ async def _join_channel(
         return
     _joining_guilds.add(guild.id)
     try:
-        old_speaker = speakers.pop(guild.id, None)
-        if old_speaker:
-            try:
-                await old_speaker.close()
-            except Exception:
-                pass
+        await _end_voice_session(guild.id)
 
         # После реального дисконнекта (кик, разрыв сети) py-cord иногда не
         # успевает сам обнулить guild.voice_client — тогда channel.connect()
@@ -436,36 +438,39 @@ async def _join_channel(
         # Ограничиваем таймаутом, чтобы хотя бы получить ошибку в лог и
         # освободить _joining_guilds, вместо тихого зависания навсегда.
         vc = await asyncio.wait_for(channel.connect(), timeout=20)
-        speakers[guild.id] = Speaker(vc, bot.loop)
+        speaker = speakers[guild.id] = Speaker(vc, bot.loop)
+        _touch_activity(guild.id)
+        joined_at = last_human_activity[guild.id] = time.monotonic()
+        last_idle_song.pop(guild.id, None)
+        ready = asyncio.Event()
+        voice_sessions[guild.id] = bot.loop.create_task(_receive_voice(guild, speaker, ready))
+        idle_tasks[guild.id] = bot.loop.create_task(idle_watcher(guild))
+        try:
+            await asyncio.wait_for(ready.wait(), timeout=5)
+        except asyncio.TimeoutError:
+            print("[voice] Приём ещё не готов, пропускаю приветствие.")
+            return
 
-        if announce:
-            # Та же серилизация, что и у обычных фраз: greeting генерируется под
-            # локом, чтобы не столкнуться лбами с первым же вопросом пользователя
-            # (два одновременных запроса к CPU-модели топят друг друга по времени).
+        if announce and speakers.get(guild.id) is speaker:
+            # Слушаем уже во время подготовки приветствия. Если поступил
+            # вопрос, обрабатываем его сразу после освобождения лока.
             lock = utterance_locks.setdefault(guild.id, asyncio.Lock())
+            if lock.locked() or last_human_activity.get(guild.id) != joined_at:
+                return
             try:
                 async with lock:
                     if kicked:
                         line = await asyncio.to_thread(llm.generate_kick_complaint)
                     else:
                         line = await asyncio.to_thread(llm.generate_greeting)
-                print(f"[bot {'kicked-rejoin' if kicked else 'greeting'}] {line}")
-                await speakers[guild.id].say(line)
+                if speakers.get(guild.id) is speaker and not pending_utterances.get(guild.id):
+                    print(f"[bot {'kicked-rejoin' if kicked else 'greeting'}] {line}")
+                    await speaker.say(line)
             except Exception as e:
                 print(f"[voice] Не удалось сгенерировать реплику при входе: {e}")
-
-        voice_sessions[guild.id] = True
-        await _vc_call(
-            vc.start_recording, _make_sink(guild), make_after_recording(guild), label="start_recording"
-        )
-        _touch_activity(guild.id)
-        last_human_activity[guild.id] = time.monotonic()
-        last_idle_song.pop(guild.id, None)
-
-        old_idle = idle_tasks.pop(guild.id, None)
-        if old_idle:
-            old_idle.cancel()
-        idle_tasks[guild.id] = bot.loop.create_task(idle_watcher(guild))
+            if speakers.get(guild.id) is speaker:
+                for uid, pcm in pending_utterances.pop(guild.id, {}).items():
+                    await handle_utterance(guild.id, uid, pcm)
     finally:
         _joining_guilds.discard(guild.id)
 
@@ -476,15 +481,7 @@ async def on_voice_state_update(
 ):
     if member.id != bot.user.id or before.channel is None or after.channel is not None:
         return
-    guild_id = member.guild.id
-    voice_sessions[guild_id] = False
-    pending_utterances.pop(guild_id, None)
-    idle_task = idle_tasks.pop(guild_id, None)
-    if idle_task:
-        idle_task.cancel()
-    speaker = speakers.pop(guild_id, None)
-    if speaker:
-        await speaker.close()
+    await _end_voice_session(member.guild.id)
     print("[voice] Отключена от канала. Для входа используй ari!join.")
 
 
@@ -508,16 +505,12 @@ async def leave_cmd(ctx: commands.Context):
     if not vc:
         await ctx.send("Я не в голосовом канале.")
         return
-    voice_sessions[ctx.guild.id] = False
-    pending_utterances.pop(ctx.guild.id, None)
-    idle_task = idle_tasks.pop(ctx.guild.id, None)
-    if idle_task:
-        idle_task.cancel()
-    speaker = speakers.pop(ctx.guild.id, None)
-    if speaker:
-        await speaker.close()
+    await _end_voice_session(ctx.guild.id)
     if vc.is_recording():
-        await _vc_call(vc.stop_recording, label="stop_recording")
+        try:
+            await asyncio.wait_for(asyncio.to_thread(vc.stop_recording), timeout=5)
+        except Exception as e:
+            print(f"[voice] Не удалось остановить запись перед выходом: {e!r}")
     await vc.disconnect()
     await ctx.send("Отключился.")
 

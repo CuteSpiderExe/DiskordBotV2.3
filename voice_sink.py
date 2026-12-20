@@ -21,35 +21,46 @@ import config
 
 
 class VoiceSink(discord.sinks.Sink):
-    def __init__(self, loop: asyncio.AbstractEventLoop, on_utterance, is_bot_speaking):
+    def __init__(self, loop: asyncio.AbstractEventLoop, on_utterance, is_bot_speaking,
+                 *, bot_id: int | None = None, full_duplex: bool = True):
         """
         on_utterance(uid: int, pcm16k_mono: bytes) — корутина, вызывается когда
             пользователь закончил фразу;
-        is_bot_speaking() -> bool — пока бот говорит, входящие пакеты вообще
-            не обрабатываются (не только не прерывают её — не буферизуются
-            и не распознаются впоследствии). Ограничение одновременного
-            воспроизведения и приёма оставлено для текущей ветки py-cord.
-            Во время синтеза, пока воспроизведение не началось, приём работает.
+        is_bot_speaking() -> bool — сейчас проигрывается ответ. В полном
+            дуплексе смена этого состояния не влияет на границы фразы.
         """
         super().__init__()
         self.loop = loop
         self.on_utterance = on_utterance
         self.is_bot_speaking = is_bot_speaking
+        self.bot_id = bot_id
+        self.full_duplex = full_duplex
+        self._overlap: set[int] = set()
 
         # write вызывается потоком Discord, watchdog — из asyncio.
         self._lock = threading.RLock()
-        self._closed = False
         self.vads = {}
         self._resample_states = {}
         self._remainders = defaultdict(bytes)
         self._preroll = defaultdict(lambda: deque(maxlen=max(1, 200 // config.FRAME_MS)))
         self._speech_bytes = defaultdict(int)
         self.buffers: dict[int, list[bytes]] = defaultdict(list)
-        self.last_voice_ts: dict[int, float] = {}
+        self._last_frame_ts: dict[int, float] = {}
+        self._silence_ms: dict[int, int] = {}
         self.speaking: dict[int, bool] = defaultdict(bool)
         self._watchdog_task = loop.create_task(self._silence_watchdog())
 
     # --- Приём пакетов ---
+
+    def start_recording(self, vc):
+        """Выполняется в потоке. Выход из канала может опередить start_recording."""
+        if self.finished:
+            return
+        vc.start_recording(self)
+        # Отмена asyncio.to_thread не останавливает уже запущенный поток.
+        # Если ari!leave успела закрыть этот sink, снять поздний приёмник.
+        if self.finished and vc.is_recording():
+            vc.stop_recording()
 
     @Filters.container
     def write(self, data, user):
@@ -60,16 +71,20 @@ class VoiceSink(discord.sinks.Sink):
 
     def _handle(self, data, user):
         with self._lock:
-            if not self._closed:
+            if not self.finished:
                 self._handle_locked(data, user)
 
     def _handle_locked(self, data, user):
-        if user is None:
+        if user is None or getattr(user, "bot", False):
             return
         uid = int(user.id) if hasattr(user, "id") else int(user)
+        # В py-cord источник может быть discord.Object, без признака bot.
+        if uid == self.bot_id:
+            return
 
         now = time.monotonic()
-        if self.is_bot_speaking():
+        playing = self.is_bot_speaking()
+        if not self.full_duplex and playing:
             self._pause_capture()
             return
 
@@ -90,23 +105,30 @@ class VoiceSink(discord.sinks.Sink):
         end = len(frames) // frame_bytes * frame_bytes
         self._remainders[uid] = frames[end:]
         for offset in range(0, end, frame_bytes):
-            self._accept_frame(uid, frames[offset:offset + frame_bytes], now)
+            self._accept_frame(uid, frames[offset:offset + frame_bytes], now, playing)
 
-    def _accept_frame(self, uid, frame, now):
+    def _accept_frame(self, uid, frame, now, playing=False):
         vad = self.vads.get(uid)
         if vad is None:
             vad = self.vads[uid] = webrtcvad.Vad(3)
         is_speech = vad.is_speech(frame, config.VAD_SAMPLE_RATE)
         if is_speech:
+            if playing:
+                self._overlap.add(uid)
             if not self.speaking[uid]:
                 self.buffers[uid].extend(self._preroll[uid])
                 self._preroll[uid].clear()
-            self.last_voice_ts[uid] = now
+            self._silence_ms[uid] = 0
             self.speaking[uid] = True
             self._speech_bytes[uid] += len(frame)
+        elif self.speaking[uid]:
+            self._silence_ms[uid] += config.FRAME_MS
         if self.speaking[uid]:
             # Сохраняем паузы и тихие окончания внутри всей фразы.
+            self._last_frame_ts[uid] = now
             self.buffers[uid].append(frame)
+            if self._silence_ms[uid] >= config.SILENCE_LIMIT_SEC * 1000:
+                self._finalize(uid)
         else:
             self._preroll[uid].append(frame)
 
@@ -116,18 +138,27 @@ class VoiceSink(discord.sinks.Sink):
         pcm = b"".join(self.buffers.pop(uid, []))
         min_bytes = int(config.VAD_SAMPLE_RATE * config.MIN_UTTERANCE_SEC) * 2
         voiced_bytes = self._speech_bytes.pop(uid, 0)
-        self.last_voice_ts.pop(uid, None)
+        self._last_frame_ts.pop(uid, None)
+        self._silence_ms.pop(uid, None)
+        overlapped = uid in self._overlap
+        self._overlap.discard(uid)
         if voiced_bytes >= min_bytes:
+            if overlapped:
+                print(f"[duplex] Принята фраза во время ответа, user={uid}, "
+                      f"audio={len(pcm) / (2 * config.VAD_SAMPLE_RATE):.2f}s")
             asyncio.run_coroutine_threadsafe(self.on_utterance(uid, pcm), self.loop)
 
     def _expire(self, now):
-        for uid in list(self.last_voice_ts):
-            if now - self.last_voice_ts[uid] > config.SILENCE_LIMIT_SEC:
+        # Пока поступают кадры, считаем паузу по длительности PCM. Если
+        # Discord замолчал, добавляем только время с последнего кадра.
+        # Задержки обработки предыдущих пакетов не растягивают паузу.
+        for uid, last_frame in list(self._last_frame_ts.items()):
+            if self._silence_ms[uid] / 1000 + (now - last_frame) >= config.SILENCE_LIMIT_SEC:
                 self._finalize(uid)
 
     def _pause_capture(self):
         # Не склеиваем речь до и после ответа; уже принятую фразу отдаём STT.
-        for uid in list(self.last_voice_ts):
+        for uid in list(self._last_frame_ts):
             self._finalize(uid)
         self._preroll.clear()
         self._remainders.clear()
@@ -143,18 +174,22 @@ class VoiceSink(discord.sinks.Sink):
         while True:
             await asyncio.sleep(0.1)
             with self._lock:
-                if self._closed:
+                if self.finished:
                     return
-                if self.is_bot_speaking():
+                if not self.full_duplex and self.is_bot_speaking():
                     self._pause_capture()
                 else:
                     self._expire(time.monotonic())
 
     def cleanup(self):
         with self._lock:
-            self._closed = True
+            if self.finished:
+                return
+            self.finished = True
+            self._overlap.clear()
             self.buffers.clear()
-            self.last_voice_ts.clear()
+            self._last_frame_ts.clear()
+            self._silence_ms.clear()
             self.speaking.clear()
             self._speech_bytes.clear()
             self._preroll.clear()
