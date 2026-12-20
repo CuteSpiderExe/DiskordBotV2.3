@@ -24,6 +24,42 @@ def module(name, path):
 
 
 class MemoryTests(unittest.TestCase):
+    def test_conversation_ends_cleanly_and_memory_matches_the_spoken_reply(self):
+        closed = threading.Event()
+        def chunks():
+            try:
+                yield {'message': {'content': '[amused] Ого! '}}
+                yield {'message': {'content': 'Я бы с радостью поехала с тобой.'}}
+                yield {'message': {'content': ' А ещё'}}
+                self.fail('The unneeded monologue should not be generated')
+            finally:
+                closed.set()
+        self.client.chat.return_value = chunks()
+        question = 'А ты поехала бы на море?'
+        answer = list(self.llm.stream_sentences('a', question))
+        self.assertEqual(answer, ['[amused] Ого! Я бы с радостью поехала с тобой.'])
+        self.assertTrue(closed.is_set())
+        recent = self.memory.entry('a')['recent']
+        self.assertEqual(recent[-2]['content'], question)
+        self.assertEqual(recent[-1]['content'], 'Ого! Я бы с радостью поехала с тобой.')
+
+    def test_streaming_number_and_abbreviation_are_not_false_sentence_boundaries(self):
+        self.client.chat.return_value = iter(
+            {'message': {'content': s}} for s in (
+                'Примерное значение числа пи с двумя знаками равно 3.', '14.', ' А теперь'))
+        self.assertEqual(list(self.llm.stream_sentences('a', 'Чему равно число пи?')),
+                         ['Примерное значение числа пи с двумя знаками равно 3.14.'])
+        self.assertIsNone(self.llm._turn_end('Я вчера видела очень старый дом на ул. Мира.'))
+        self.assertIsNone(self.llm._turn_end('Она прошептала мне прямо на ухо «Не бойся! Я рядом'))
+
+    def test_detailed_requests_are_never_shortened_to_a_conversational_turn(self):
+        full = 'Сначала мы долго искали дорогу домой в темноте. Вдруг появился маяк. Мы спаслись!'
+        self.client.chat.side_effect = lambda **kwargs: iter([{'message': {'content': full}}])
+        for text in ('Расскажи историю', 'А теперь подробнее', 'Скажи дословно «Вот так!»',
+                     'А где маяк? И как до него добраться?'):
+            with self.subTest(text=text):
+                self.assertEqual(list(self.llm.stream_sentences('a', text)), [full])
+
     def test_short_greeting_stops_stream_but_story_keeps_going(self):
         def chunks():
             yield {'message': {'content': 'Всё отлично!'}}
@@ -326,6 +362,21 @@ class MemoryTests(unittest.TestCase):
 
 
 class SpeakerTests(unittest.IsolatedAsyncioTestCase):
+    def test_interruption_fades_only_already_playing_audio_for_one_frame(self):
+        full = b'\x10\x27' * 1920
+        source = self.module._RawPCM(full * 3)
+        for _ in range(source.LEAD_SILENCE_MS // 20 + 1):
+            source.read()
+        source.cancel(fade=True)
+        fade = source.read()
+        self.assertEqual(len(fade), source.FRAME_BYTES)
+        self.assertEqual(fade[:4], full[:4])
+        self.assertEqual(fade[-4:], bytes(4))
+        self.assertEqual(source.read(), b'')
+        pending = self.module._RawPCM(full * 3)
+        pending.cancel(fade=True)
+        self.assertEqual(pending.read(), b'')
+
     async def asyncSetUp(self):
         with patch.dict(sys.modules, discord=types.SimpleNamespace(AudioSource=object),
                         tts=types.SimpleNamespace(synthesize_pcm=lambda text: b"1234")):
@@ -338,6 +389,88 @@ class SpeakerTests(unittest.IsolatedAsyncioTestCase):
     async def asyncTearDown(self):
         await self.speaker.close()
         await asyncio.gather(self.speaker._worker_task, return_exceptions=True)
+
+    def test_temporary_starvation_keeps_partial_frame_and_only_pads_at_eof(self):
+        source = self.module._RawPCM()
+        frame = bytes(source.FRAME_BYTES)
+        source.feed(b'a' * 200)
+        for _ in range(source.LEAD_SILENCE_MS // 20):
+            self.assertEqual(source.read(), frame)
+        self.assertEqual(source.read(), frame)
+        self.assertEqual(source.underruns, 1)
+        source.feed(b'b' * 3644)
+        self.assertEqual(source.read(), b'a' * 200 + b'b' * 3640)
+        source.finish()
+        self.assertEqual(source.read(), b'bbbb' + frame[4:])
+        for _ in range(source.TRAIL_SILENCE_MS // 20):
+            self.assertEqual(source.read(), frame)
+        self.assertEqual(source.read(), b'')
+
+    async def test_one_play_begins_before_synthesis_finishes_and_preserves_the_tail(self):
+        playing, release = threading.Event(), threading.Event()
+        sources = []
+        text = 'Первая фраза. И вторая, с той же интонацией.'
+        def synthesize(whole, *, on_audio):
+            self.assertEqual(whole, text)
+            on_audio(b'a' * 3840)
+            release.wait(2)
+            on_audio(b'b' * 3840)
+            return b'c' * 3840
+        def play(source, after):
+            sources.append(source)
+            playing.set()
+        self.module.tts.synthesize_pcm = Mock(side_effect=synthesize)
+        self.vc.play.side_effect = play
+        with patch.multiple(self.module.config, QWEN_STREAM_PLAYBACK=True,
+                            TTS_ENGINE='qwen', QWEN_RUNTIME='faster'):
+            try:
+                await self.speaker.say(text)
+                self.assertTrue(await asyncio.to_thread(playing.wait, 1))
+                self.assertFalse(sources[0].finished)
+            finally:
+                release.set()
+            await asyncio.wait_for(self.speaker.queue.join(), 1)
+        source = sources[0]
+        frames = list(iter(source.read, b''))
+        self.assertEqual(frames[6:-5], [b'a' * 3840, b'b' * 3840, b'c' * 3840])
+        self.assertEqual(source.underruns, 0)
+        self.vc.play.call_args.kwargs['after'](None)
+        self.vc.play.assert_called_once()
+        self.module.tts.synthesize_pcm.assert_called_once()
+
+    async def test_streaming_can_be_disabled_for_a_long_answer(self):
+        text = 'Всё предложение для обычного режима воспроизведения.'
+        self.module.tts.synthesize_pcm = Mock(return_value=b'a' * 3840)
+        self.vc.play.side_effect = lambda source, after: after(None)
+        with patch.multiple(self.module.config, QWEN_STREAM_PLAYBACK=False,
+                            TTS_ENGINE='qwen', QWEN_RUNTIME='faster'):
+            await self.speaker.say(text)
+            await asyncio.wait_for(self.speaker.queue.join(), 1)
+        self.module.tts.synthesize_pcm.assert_called_once_with(text)
+
+    async def test_interrupt_after_first_audio_cancels_producer_and_player(self):
+        playing, cancelled = threading.Event(), threading.Event()
+        def synthesize(text, *, on_audio):
+            on_audio(b'a' * 3840)
+            if request_control.current.get().cancelled.wait(2):
+                cancelled.set()
+            request_control.check()
+            return b'late'
+        def play(source, after):
+            playing.set()
+            cancelled.wait(2)
+            after(None)
+        self.module.tts.synthesize_pcm = synthesize
+        self.vc.play.side_effect = play
+        with patch.multiple(self.module.config, QWEN_STREAM_PLAYBACK=True,
+                            TTS_ENGINE='qwen', QWEN_RUNTIME='faster'):
+            await self.speaker.say('Ещё не законченная запись.')
+            self.assertTrue(await asyncio.to_thread(playing.wait, 1))
+            await self.speaker.interrupt()
+            await asyncio.wait_for(self.speaker.queue.join(), 1)
+        self.assertTrue(cancelled.is_set())
+        self.assertEqual(self.vc.play.call_args.args[0].read(), b'')
+        self.vc.stop.assert_not_called()
 
     async def test_real_reply_replaces_pending_listening_cue(self):
         synth = Mock(return_value=b'full')

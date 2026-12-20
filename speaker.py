@@ -1,15 +1,13 @@
-"""Очередь воспроизведения: предложения синтезируются и проигрываются по
-порядку; поддерживается барж-ин (пользователь перебил — всё останавливается).
-"""
+"""Один источник Discord на реплику. Входящий голос остаётся активным."""
 
 import asyncio
-import io
 import random
 import threading
 import time
 from typing import NamedTuple
 
 import discord
+import numpy as np
 
 import config
 import listening
@@ -24,7 +22,7 @@ class _Backchannel(NamedTuple):
 
 
 class _RawPCM(discord.AudioSource):
-    """AudioSource поверх готового PCM 48kHz stereo 16-bit из памяти."""
+    """Один поток PCM 48 kHz stereo. Плеер читает кадры параллельно с TTS."""
 
     FRAME_BYTES = 3840  # 20мс * 48000Гц * 2 канала * 2 байта
     # Обычно длина синтеза не кратна ровно 20мс — раньше последний неполный
@@ -42,27 +40,66 @@ class _RawPCM(discord.AudioSource):
     # если поток обрывается резко, эти удержанные пакеты рискуют вообще не
     # воспроизвестись. Хвост тишины даёт буферу время их отпустить.
     TRAIL_SILENCE_MS = 100
+    _FADE = np.linspace(1, 0, FRAME_BYTES // 4, dtype=np.float32).repeat(2)
 
-    def __init__(self, pcm: bytes):
-        lead_silence = b"\x00" * int(48000 * 2 * 2 * self.LEAD_SILENCE_MS / 1000)
-        trail_silence = b"\x00" * int(48000 * 2 * 2 * self.TRAIL_SILENCE_MS / 1000)
-        self._buf = io.BytesIO(lead_silence + pcm + trail_silence)
-        self._cancelled = threading.Event()
+    def __init__(self, pcm: bytes | None = None, request=None):
+        self._lock = threading.Lock()
+        self._buf = bytearray(192 * self.LEAD_SILENCE_MS)
+        self._request = request
+        self._cancelled = False
+        self._fade = b""
+        self._frames_read = 0
+        self.finished = False
+        self.audio_bytes = 0
+        self.underruns = 0
+        if pcm is not None:
+            self.feed(pcm)
+            self.finish()
 
-    def cancel(self):
+    def feed(self, pcm: bytes) -> bool:
+        """Вернуть True только при поступлении первого звука."""
+        with self._lock:
+            if not pcm or self._cancelled or self.finished:
+                return False
+            self._buf.extend(pcm)
+            self.audio_bytes += len(pcm)
+            return self.audio_bytes == len(pcm)
+
+    def finish(self):
+        with self._lock:
+            self._buf.extend(bytes(192 * self.TRAIL_SILENCE_MS))
+            self.finished = True
+
+    def cancel(self, *, fade=False):
         # В fix/voice-rec-2 VoiceClient.stop() останавливает ещё и запись.
         # EOF завершает только AudioPlayer, включая его штатный callback.
-        self._cancelled.set()
+        with self._lock:
+            # При перебивании плавно погасить один 20-мс кадр уже идущей
+            # речи. До фактического старта не отдавать даже часть ответа.
+            if (fade and not self._cancelled and len(self._buf) >= self.FRAME_BYTES
+                    and self._frames_read > self.LEAD_SILENCE_MS // 20):
+                pcm = np.frombuffer(self._buf, dtype="<i2", count=self.FRAME_BYTES // 2)
+                self._fade = (pcm * self._FADE).astype("<i2").tobytes()
+            self._cancelled = True
+        if self._request is not None and not self.finished:
+            self._request.cancel()
 
     def read(self) -> bytes:
-        if self._cancelled.is_set():
-            return b""
-        chunk = self._buf.read(self.FRAME_BYTES)
-        if not chunk:
-            return b""  # реальный конец потока
-        if len(chunk) < self.FRAME_BYTES:
-            chunk += b"\x00" * (self.FRAME_BYTES - len(chunk))  # добиваем тишиной, не теряя хвост
-        return chunk
+        with self._lock:
+            if self._cancelled:
+                frame, self._fade = self._fade, b""
+                return frame
+            if self.finished and not self._buf:
+                return b""
+            if len(self._buf) < self.FRAME_BYTES and not self.finished:
+                # Временная задержка GPU. Не блокируем поток Discord и не
+                # выдаём EOF, иначе плеер потеряет всю оставшуюся реплику.
+                self.underruns += 1
+                return bytes(self.FRAME_BYTES)
+            chunk = bytes(self._buf[:self.FRAME_BYTES])
+            del self._buf[:self.FRAME_BYTES]
+            self._frames_read += 1
+            return chunk.ljust(self.FRAME_BYTES, b"\x00")
 
     def is_opus(self) -> bool:
         return False
@@ -84,8 +121,7 @@ class Speaker:
         self._next_cue_at = 0.0
         self._closed = False
         self._epoch = 0
-        self._synthesizing = 0
-        self._tts_requests = set()
+        self._tts_requests: dict[request_control.Request, asyncio.Task] = {}
         # Пока играет текущая фраза, здесь уже синтезируется следующая (если
         # её текст уже готов) — без этого между фразами возникала пауза
         # ~1-2с (время синтеза), даже когда LLM обгоняла TTS и текст был
@@ -99,7 +135,7 @@ class Speaker:
 
     @property
     def busy(self) -> bool:
-        return self.speaking or self._synthesizing > 0 or not self.queue.empty()
+        return self.speaking or bool(self._tts_requests) or not self.queue.empty()
 
     async def say(self, sentence: str):
         if not self._closed:
@@ -153,7 +189,7 @@ class Speaker:
                 break
         if self._playback is not None:
             source, done = self._playback
-            source.cancel()
+            source.cancel(fade=not self._closed)
             # Обычно EOF считывается на следующем 20-мс кадре. При пропаже
             # callback не задерживаем новый ответ до конца старой записи.
             try:
@@ -167,32 +203,64 @@ class Speaker:
         # одновременной отмене. В этом случае worker сам выйдет из цикла.
         self._closed = True
         await self.interrupt()
-        tasks = [self._worker_task]
+        tasks = [self._worker_task, *self._tts_requests.values()]
         if self._prefetch_task is not None:
             tasks.append(self._prefetch_task)
         for task in tasks:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
 
-    async def _synthesize(self, sentence: str, epoch=None) -> bytes:
+    async def _synthesize(self, sentence: str, epoch=None) -> _RawPCM | None:
         if epoch is not None and epoch != self._epoch:
             self.queue.task_done()
-            return b""
-        self._synthesizing += 1
+            return None
         listening.prioritize_answer()
         request = request_control.Request()
-        self._tts_requests.add(request)
+        source = _RawPCM(request=request)
+        ready = asyncio.Event()
+        self._tts_requests[request] = self.loop.create_task(
+            self._produce(sentence, request, source, ready))
+        try:
+            await ready.wait()
+        except asyncio.CancelledError:
+            source.cancel()
+            raise
+        if request.cancelled.is_set():
+            raise request_control.RequestCancelled()
+        return source if source.audio_bytes else None
+
+    async def _produce(self, sentence, request, source, ready):
+        """Держим запрос доступным для прерывания вплоть до последнего кадра."""
         token = request_control.current.set(request)
         started = time.monotonic()
         print(f"[tts start] {sentence}")
+
+        def on_audio(pcm):
+            if source.feed(pcm):
+                print(f"[tts first] {time.monotonic() - started:.3f}s; buffer={len(pcm) / 192000:.2f}s")
+                self.loop.call_soon_threadsafe(ready.set)
+
         try:
-            pcm = await asyncio.to_thread(tts.synthesize_pcm, sentence)
-            print(f"[tts ready] {time.monotonic() - started:.1f}s; audio={len(pcm) / 192000:.1f}s; {sentence}")
-            return pcm
+            early = (config.TTS_ENGINE == "qwen" and config.QWEN_RUNTIME == "faster"
+                     and config.QWEN_STREAM_PLAYBACK and len(sentence) > 16)
+            options = {"on_audio": on_audio} if early else {}
+            tail = await asyncio.to_thread(tts.synthesize_pcm, sentence, **options)
+            request_control.check()
+            source.feed(tail)
+            source.finish()
+            elapsed = time.monotonic() - started
+            print(f"[tts ready] {elapsed:.1f}s; audio={source.audio_bytes / 192000:.1f}s; {sentence}")
+        except request_control.RequestCancelled:
+            source.cancel()
+            if ready.is_set():
+                print("[tts cancelled] Остановлен синтез во время воспроизведения.")
+        except Exception as exc:
+            source.cancel()
+            print(f"[speaker] Ошибка синтеза: {exc!r}")
         finally:
             request_control.current.reset(token)
-            self._tts_requests.discard(request)
-            self._synthesizing -= 1
+            self._tts_requests.pop(request, None)
+            ready.set()
             self.queue.task_done()
 
     async def _worker(self):
@@ -208,7 +276,7 @@ class Speaker:
                     sentence = self._prefetch_sentence
                     epoch = self._prefetch_epoch
                     self._prefetch_task = None
-                    pcm = await task
+                    source = await task
                 else:
                     sentence = await self.queue.get()
                     epoch = self._epoch
@@ -220,10 +288,10 @@ class Speaker:
                         if time.monotonic() > cue.expires or not self.queue.empty():
                             self._cue = None
                             continue
-                        sentence, pcm = cue.text, cue.pcm
+                        sentence, source = cue.text, _RawPCM(cue.pcm)
                         print(f"[live reaction] {sentence}")
                     else:
-                        pcm = await self._synthesize(sentence)
+                        source = await self._synthesize(sentence)
             except request_control.RequestCancelled:
                 print("[tts cancelled] Устаревший синтез остановлен.")
                 continue
@@ -240,10 +308,11 @@ class Speaker:
                 if epoch != self._epoch:
                     print(f"[voice discarded] {sentence}")
                     continue
-                if not pcm:
+                if source is None:
                     print(f"[voice empty] {sentence}")
                     continue
                 if not self.vc.is_connected():
+                    source.cancel()
                     continue
                 done = asyncio.Event()
 
@@ -254,7 +323,6 @@ class Speaker:
 
                 # Регистрируем источник до передачи в поток: прерывание
                 # возможно, даже если vc.play() ещё не успел вернуться.
-                source = _RawPCM(pcm)
                 self._playback = (source, done)
                 print(f"[play start] {sentence}")
                 try:
@@ -277,10 +345,14 @@ class Speaker:
                     self._prefetch_epoch = epoch
                     self._prefetch_task = asyncio.create_task(self._synthesize(next_sentence, epoch))
 
-                duration = len(pcm) / (48000 * 2 * 2)
+                # У открытого источника пока известна только длина буфера.
+                duration = source.audio_bytes / 192000 if source.finished else config.QWEN_MAX_TOKENS / 12.5
                 try:
                     await asyncio.wait_for(done.wait(), timeout=duration + (1.0 if cue else 10.0))
-                    stopped = epoch != self._epoch or (cue is not None and self._cue is not cue)
+                    stopped = (epoch != self._epoch or not source.finished
+                               or (cue is not None and self._cue is not cue))
+                    if source.underruns:
+                        print(f"[tts underrun] Ожидание звука во время воспроизведения {source.underruns * 20} мс")
                     result = "interrupted" if stopped else "finished"
                     print(f"[play {result}] {sentence}")
                 except asyncio.TimeoutError:

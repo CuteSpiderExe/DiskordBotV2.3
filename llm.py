@@ -1,4 +1,4 @@
-"""LLM-слой: Ollama со стримингом, персонаж, нарезка потока на предложения."""
+"""LLM-слой: Ollama со стримингом, персонаж и подготовка голосовых реплик."""
 
 import re
 import threading
@@ -14,7 +14,7 @@ import ollama
 import config
 import discord_tools
 import memory
-from voice_style import strip_markers, strip_tool_markup, strip_html_markup, TOOL_MARKUP_RE, japanese_only
+from voice_style import strip_markers, strip_tool_markup, strip_html_markup, japanese_only
 from voice_style import emotion_request, emotion_reaction
 
 _client = ollama.Client(host=config.OLLAMA_HOST, timeout=config.OLLAMA_TIMEOUT_SEC)
@@ -348,12 +348,7 @@ def ask(key: str, user_text: str, voice: bool = False, status: str = "", name: s
     return answer
 
 
-# --- Стриминговый ответ, нарезанный на предложения — для голоса ---
-
-_SENTENCE_END = re.compile(r"([.!?…]+[\s\"»)]*)")
-# Реплики короче этого клеятся со следующим предложением перед синтезом —
-# см. комментарий в stream_sentences().
-_MIN_TTS_CHARS = 15
+# --- Голосовые ответы ---
 
 
 def stream_sentences(key, user_text, status="", name=""):
@@ -415,7 +410,46 @@ def _one_sentence(text):
         text.strip(), re.I))
 
 
-def _complete_voice_chunks(messages, *, translation=False, tools=True, brief=False):
+_FULL_TURN = re.compile(
+    r"\b(?:расскаж\w*|рассказ\w*|истори\w*|сказк\w*|анекдот\w*|шутк\w*|стих\w*|песн\w*|"
+    r"объясн\w*|поясн\w*|подробн\w*|разв[её]рну\w*|детальн\w*|продолж\w*|пошагов\w*|"
+    r"перечисл\w*|несколько|вариант\w*|рецепт\w*|инструкци\w*|список|сравни\w*|назови|"
+    r"произнес\w*|прочит\w*|дословно|целиком|цитат\w*|сочини\w*|придумай|"
+    r'перескаж\w*|повтори\w*|перевед\w*|напиши\w*)\b|[«"]', re.I)
+_SPOKEN_TURN = (
+    "\n\nОтветь как в живом разговоре. Сразу скажи главное одной короткой фразой, "
+    "до 12 слов. Без вступления, эмодзи и встречного вопроса."
+)
+_FULL_SPOKEN_TURN = (
+    "\n\nГовори короткими фразами. Уложи весь ответ в 3–5 коротких предложений "
+    "и закончи мысль. Если задан объём или нужно произнести текст, сохрани его целиком."
+)
+_NEXT_SENTENCE = re.compile(r'([.!?]+)[»”")]*\s+(?=[А-ЯЁA-Z0-9\[])')
+
+
+def _turn_end(text: str, *, greeting=False) -> int | None:
+    """Wait for evidence of a new sentence so '3.' + '14' stays together."""
+    if greeting:
+        end = re.search(r"[!?。！？…]+|\.(?!\d)", text)
+        if end and len(strip_markers(text[:end.start()]).strip()) >= 2:
+            return end.end()
+        return None
+    count = 0
+    for match in _NEXT_SENTENCE.finditer(text):
+        prefix = strip_markers(text[:match.end()]).strip()
+        if ("..." in match[1] or prefix.count("«") != prefix.count("»")
+                or prefix.count('"') % 2 or prefix.count("(") != prefix.count(")")):
+            continue
+        if re.search(r"\b(?:[а-яёa-z]|ул|им|гг|рис|стр|руб|млн|тыс)\.$", prefix, re.I):
+            continue
+        count += 1
+        # После короткого «Ох!» или «Знаешь что?» оставляем место для сути.
+        if count >= 2 or len(prefix.split()) >= 7:
+            return match.end()
+    return None
+
+
+def _complete_voice_chunks(messages, *, translation=False, tools=True, brief=False, concise=False):
     """Retry token-limited output before any text or tool calls escape."""
     for attempt in range(2):
         budget = config.LLM_MAX_TOKENS if attempt == 0 else max(512, config.LLM_MAX_TOKENS * 2)
@@ -432,7 +466,7 @@ def _complete_voice_chunks(messages, *, translation=False, tools=True, brief=Fal
             tools=discord_tools.VOICE_TOOLS if tools and not translation else [], options=_opts(num_predict=budget),
             keep_alive=config.OLLAMA_KEEP_ALIVE, think=False, stream=True)
         chunks = []
-        if brief:
+        if brief or concise:
             # Stop decoding only after a complete conversational reply, before TTS.
             received = ""
             active = _active_chunks(stream)
@@ -440,9 +474,9 @@ def _complete_voice_chunks(messages, *, translation=False, tools=True, brief=Fal
                 for chunk in active:
                     chunks.append(chunk)
                     received += chunk.get("message", {}).get("content") or ""
-                    end = re.search(r"[!?。！？…]+|\.(?!\d)", received)
-                    if end and len(strip_markers(received[:end.start()]).strip()) >= 2:
-                        chunks = [{"message": {"content": received[:end.end()]},
+                    stop = _turn_end(received, greeting=brief)
+                    if stop:
+                        chunks = [{"message": {"content": received[:stop].strip()},
                                    "done_reason": "sentence"}]
                         break
             finally:
@@ -469,8 +503,7 @@ def _stream_sentences(
     key: str, user_text: str, status: str = "", name: str = ""
 ) -> Generator[str, None, None]:
     """
-    Проверяет завершение ответа LLM и выдаёт его предложения.
-    Вызывающая сторона собирает их для единой озвучки; полный ответ сохраняется в память.
+    Выдаёт проверенный текст каждого раунда. Бот озвучивает их одним вызовом.
     """
     memory.append(key, "user", user_text)
     emotion = emotion_request(user_text)
@@ -506,15 +539,22 @@ def _stream_sentences(
         messages = [messages[0]] + [m for m in messages[1:]
             if m['role'] != 'assistant' or (not re.search(r'[А-Яа-яЁё]', m['content'])
                 and len(m['content']) <= 160)]
+    concise = False
     if translation:
         # Translation needs neither character instructions nor Discord tools.
         # Including old verbose replies encourages the model to imitate them.
         messages = _translation_messages(phrase)
+    elif not tools and get_reply_language(key) == "Russian":
+        # Длинные ответы в истории задают модели темп монолога. Напоминаем
+        # формат рядом с вопросом, не меняя сам вопрос в памяти.
+        concise = not _FULL_TURN.search(user_text) and user_text.count("?") <= 1
+        hint = _SPOKEN_TURN if concise else _FULL_SPOKEN_TURN
+        messages[-1] = {"role": "user", "content": user_text + hint}
 
     final_answer = ""
     try:
         for _ in range(discord_tools.MAX_TOOL_ROUNDS):
-            stream = _complete_voice_chunks(messages, translation=translation, tools=tools,
+            stream = _complete_voice_chunks(messages, translation=translation, tools=tools, concise=concise,
                                             brief=not tools and not translation and _one_sentence(user_text))
             if get_reply_language(key) == "Japanese" and not any(
                     c.get('message', {}).get('tool_calls') for c in stream):
@@ -530,49 +570,17 @@ def _stream_sentences(
                 answer = prepare_voice_answer(key, raw)
                 stream = [{'message': {'content': answer}}]
 
-            buffer = ""
             round_answer = ""
             tool_calls = []
-            # Короткие фрагменты объединяем со следующим предложением,
-            # чтобы синтез получал достаточно контекста для естественной речи.
-            pending = ""
-            technical_tail = False
             for chunk in _active_chunks(stream):
                 msg = chunk.get("message", {})
                 calls = msg.get("tool_calls")
                 if calls and tools:
                     tool_calls.extend(calls)
-                piece = msg.get("content", "")
-                if not piece:
-                    continue
-                round_answer += piece
-                if technical_tail:
-                    continue
-                buffer += piece
-                if TOOL_MARKUP_RE.search(buffer):
-                    buffer = strip_tool_markup(buffer)
-                    technical_tail = True
-
-                # Вырезаем из буфера все законченные предложения
-                while True:
-                    m = _SENTENCE_END.search(buffer)
-                    if not m:
-                        break
-                    sentence = _sanitize(buffer[: m.end()])
-                    buffer = buffer[m.end() :]
-                    if not sentence:
-                        continue
-                    pending = f"{pending} {sentence}".strip() if pending else sentence
-                    if len(pending) >= _MIN_TTS_CHARS:
-                        yield pending
-                        pending = ""
-            tail = _sanitize(buffer)
-            if pending:
-                tail = f"{pending} {tail}".strip() if tail else pending
-            if tail:
-                yield tail
-
+                round_answer += msg.get("content") or ""
             final_answer = _sanitize(round_answer)
+            if final_answer:
+                yield final_answer
             if not tool_calls:
                 break
             # Модель попросила вызвать инструмент (замьютить участника,

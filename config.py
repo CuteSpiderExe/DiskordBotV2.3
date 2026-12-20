@@ -72,6 +72,7 @@ TTS_ENGINE = os.getenv("TTS_ENGINE", "qwen").lower()
 
 # Qwen runs in the separate environment already used for the voice trials.
 QWEN_RUNTIME = os.getenv("QWEN_RUNTIME", "faster").lower()
+QWEN_STREAM_PLAYBACK = os.getenv("QWEN_STREAM_PLAYBACK", "true").lower() in {"1", "true", "yes", "on"}
 QWEN_PYTHON = _path(os.getenv("QWEN_PYTHON", "qwen_tts_trial/faster_env/Scripts/python.exe"))
 QWEN_MODEL_DIR = _path(os.getenv("QWEN_MODEL_DIR", "qwen_tts_trial/weights/custom"))
 QWEN_CACHE_DIR = _path(os.getenv("QWEN_CACHE_DIR", "qwen_tts_trial/cache"))

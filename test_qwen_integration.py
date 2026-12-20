@@ -1,6 +1,7 @@
 import base64
 import importlib.util
 import io
+import json
 from pathlib import Path
 import queue
 import sys
@@ -9,6 +10,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 import numpy as np
+import request_control
 from audio_pcm import stereo48k
 from voice_style import delivery, delivery_instruction, strip_html_markup, speech_language, japanese_only
 
@@ -103,6 +105,55 @@ class BackendTests(unittest.TestCase):
 
     def tearDown(self):
         self.backend.close()
+
+    def _streaming_worker(self, *responses):
+        proc = Mock()
+        proc.poll.return_value = None
+        proc.stdin = io.StringIO()
+        self.backend._process = proc
+        self.backend._can_cancel = self.backend._can_stream = True
+        self.backend._responses = queue.Queue()
+        for response in responses:
+            self.backend._responses.put(response)
+        return proc
+
+    def test_stream_forwards_each_block_once_and_returns_only_tail(self):
+        proc = self._streaming_worker(
+            {"partial": True, "pcm": "YQ=="}, {"partial": True, "pcm": "Yg=="}, {"pcm": "Yw=="})
+        parts = []
+        text = "Привет! Скажу кое-что по секрету."
+        tail = self.backend.synthesize(text, "whisper", on_audio=parts.append)
+        self.assertEqual((parts, tail), ([b"a", b"b"], b"c"))
+        data = json.loads(proc.stdin.getvalue())
+        self.assertEqual(data["text"], text)
+        self.assertTrue(data["stream"])
+
+    def test_cancel_drains_all_old_blocks_and_reuses_the_process(self):
+        proc = self._streaming_worker(
+            {"partial": True, "pcm": "YQ=="}, {"partial": True, "pcm": "Yg=="},
+            {"cancelled": True}, {"pcm": "Yw=="})
+        request = request_control.Request()
+        received = []
+        def interrupt(pcm):
+            received.append(pcm)
+            request.cancel()
+        token = request_control.current.set(request)
+        try:
+            with self.assertRaises(request_control.RequestCancelled):
+                self.backend.synthesize("Предыдущий длинный ответ.", on_audio=interrupt)
+        finally:
+            request_control.current.reset(token)
+        self.assertEqual(received, [b"a"])
+        self.assertEqual(self.backend.synthesize("Новый ответ."), b"c")
+        commands = [json.loads(line) for line in proc.stdin.getvalue().splitlines()]
+        self.assertEqual(commands[1], {"cancel": commands[0]["id"]})
+        proc.kill.assert_not_called()
+
+    def test_stream_error_after_audio_invalidates_worker(self):
+        proc = self._streaming_worker({"partial": True, "pcm": "YQ=="}, {"error": "decode failure"})
+        with self.assertRaisesRegex(RuntimeError, "decode failure"):
+            self.backend.synthesize("Одна длинная фраза.", on_audio=Mock())
+        proc.kill.assert_called_once()
 
     def test_utf8_request_and_pcm_response(self):
         proc = Mock()
