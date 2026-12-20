@@ -107,6 +107,9 @@ class BackendTests(unittest.TestCase):
         self.backend.close()
 
     def _streaming_worker(self, *responses):
+        # A Windows scheduling tick can exceed the 10 ms timeout used
+        # by the separate missing-response test.
+        self.module.config.QWEN_TIMEOUT_SEC = 1.0
         proc = Mock()
         proc.poll.return_value = None
         proc.stdin = io.StringIO()

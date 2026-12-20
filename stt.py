@@ -27,7 +27,8 @@ def _load(gpu):
                           compute_type="float16" if gpu else "int8",
                           cpu_threads=config.WHISPER_CPU_THREADS)
     _gpu = gpu
-    print(f"[stt] {config.WHISPER_MODEL_SIZE} {device} beam={config.WHISPER_BEAM_SIZE}")
+    print(f"[stt] {config.WHISPER_MODEL_SIZE} {device} beam={config.WHISPER_BEAM_SIZE} "
+          f"fast_max={config.WHISPER_FAST_MAX_SEC:g}s")
 
 
 def warmup():
@@ -76,27 +77,33 @@ def transcribe_pcm16(pcm_bytes: bytes, *, warmup=False, require_wake_word: bool 
         try:
             if _model is None:
                 _load(config.WHISPER_DEVICE in ("auto", "cuda"))
-            return _decode(audio)
+            return _decode(audio, warmup=warmup)
         except (RuntimeError, OSError, ValueError) as exc:
             if config.WHISPER_DEVICE != "auto" or (_model is not None and not _gpu):
                 raise
             print(f"[stt] CUDA недоступна, повторяю на CPU: {exc}")
         _load(False)
-        return _decode(audio)
+        return _decode(audio, warmup=warmup)
 
 
-def _decode(audio):
+def _decode(audio, *, warmup=False):
+    if warmup:
+        # На тишине VAD вырезает весь вход. Прогреваем также энкодер и
+        # декодер, затем обычным путём прогреваем VAD на той же тишине.
+        trial, _ = _model.transcribe(
+            audio, language="ru", beam_size=config.WHISPER_BEAM_SIZE,
+            vad_filter=False, without_timestamps=True, temperature=0.0, max_new_tokens=4)
+        list(trial)  # faster-whisper запускает вычисления при чтении генератора.
+
+    fast = len(audio) <= config.WHISPER_FAST_MAX_SEC * config.VAD_SAMPLE_RATE
     # Буфер может содержать паузу внутри (две фразы, разделённые молчанием
     # короче SILENCE_LIMIT_SEC, склеиваются в одну — см. voice_sink.py). Без
     # vad_filter Whisper пытается озвучить и эту паузу, что даёт мусор на стыке.
     # condition_on_previous_text=False — иначе одна галлюцинация на тишине
     # затравливает следующий сегмент внутри того же вызова, и модель начинает
     # уверенно "договаривать" её же текст дальше.
-    # word_timestamps + hallucination_silence_threshold — встроенный в саму
-    # faster-whisper механизм именно под этот класс галлюцинаций: если
-    # внутри куска есть подозрительно долгая тишина без слов, а модель
-    # всё равно что-то "услышала" по бокам от неё — считает это признаком
-    # галлюцинации и обрезает, а не просто доверяет тексту.
+    # Коротким командам нужен только текст. На длинных записях сохраняем
+    # выравнивание слов и отсев галлюцинаций около длинных пауз.
     segments, _ = _model.transcribe(
         audio,
         language="ru",
@@ -104,8 +111,9 @@ def _decode(audio):
         hotwords=config.WHISPER_HOTWORDS or None,
         vad_filter=True,
         condition_on_previous_text=False,
-        word_timestamps=True,
-        hallucination_silence_threshold=2.0,
+        without_timestamps=fast,
+        word_timestamps=not fast,
+        hallucination_silence_threshold=None if fast else 2.0,
     )
     parts = []
     for seg in segments:
@@ -125,4 +133,4 @@ def _decode(audio):
         if _HALLUCINATION_RE.search(seg.text) or _REPEATED_WORD_RE.search(seg.text):
             continue
         parts.append(seg.text)
-    return " ".join(parts).strip()
+    return "" if warmup else " ".join(parts).strip()

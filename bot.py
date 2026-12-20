@@ -161,11 +161,9 @@ async def on_message(message: discord.Message):
 # ---------- Голосовой пайплайн ----------
 
 
-# guild_id -> {uid: (pcm, требовалось ли имя)} — по одной отложенной фразе на
-# каждого, кто говорил, пока бот был занят предыдущей. Так при разговоре
-# нескольких людей никто не теряется совсем, но и очередь не растёт
-# бесконечно — на человека хранится не более одной, самой свежей фразы.
-pending_utterances: dict[int, dict[int, tuple[bytes, bool]]] = {}
+# guild_id -> {uid: (pcm, требовалось ли имя, предварительное распознавание)}.
+# Пока бот занят, сохраняем последнюю фразу каждого участника.
+pending_utterances: dict[int, dict[int, tuple[bytes, bool, asyncio.Task | None]]] = {}
 
 
 def _live_owner(guild_id: int) -> int | None:
@@ -198,7 +196,14 @@ def _is_singing_request(text: str) -> bool:
         r"[^.!?]{0,60}\b(?:спеть|напеть|петь|песенку|песню)\b", text, re.I))
 
 
-async def _process_utterance(guild_id: int, uid: int, pcm16k: bytes, needs_name: bool = False):
+async def _transcribe(pcm16k, needs_name):
+    started = time.monotonic()
+    text = await asyncio.to_thread(stt.transcribe_pcm16, pcm16k, require_wake_word=needs_name)
+    return text, time.monotonic() - started, needs_name
+
+
+async def _process_utterance(guild_id: int, uid: int, pcm16k: bytes, needs_name: bool = False,
+                             preview=None):
     speaker = speakers.get(guild_id)
     if speaker is None:
         return
@@ -206,11 +211,16 @@ async def _process_utterance(guild_id: int, uid: int, pcm16k: bytes, needs_name:
     # Учитываем и очередь, и смену режима за время распознавания.
     # Нельзя принять чужую фразу, сказанную до включения live.
     needs_name = needs_name or _requires_name(guild_id, uid)
-    text = await asyncio.to_thread(stt.transcribe_pcm16, pcm16k, require_wake_word=needs_name)
+    recognition = await preview if preview is not None else None
+    if recognition is None:
+        recognition = await _transcribe(pcm16k, needs_name)
+    text, duration, needed_name_at_start = recognition
+    needs_name = needs_name or needed_name_at_start
     t1 = time.monotonic()
     if not text or len(text) < 2 or speakers.get(guild_id) is not speaker:
         return
-    print(f"[{time.strftime('%H:%M:%S')}] [user {uid}] {text}  (STT: {t1 - t0:.1f}с)")
+    print(f"[{time.strftime('%H:%M:%S')}] [user {uid}] {text}  "
+          f"(STT: {duration:.3f}с, ожидание после паузы {t1 - t0:.3f}с)")
 
     if (needs_name or _requires_name(guild_id, uid)) and (
         config.WAKE_WORD_RE is None or not config.WAKE_WORD_RE.search(text)
@@ -277,7 +287,8 @@ async def _process_utterance(guild_id: int, uid: int, pcm16k: bytes, needs_name:
     llm.schedule_compression(str(uid))
 
 
-async def handle_utterance(guild_id: int, uid: int, pcm16k: bytes, needs_name: bool = False):
+async def handle_utterance(guild_id: int, uid: int, pcm16k: bytes, needs_name: bool = False,
+                          preview=None):
     speaker = speakers.get(guild_id)
     if speaker is None:
         return
@@ -293,22 +304,23 @@ async def handle_utterance(guild_id: int, uid: int, pcm16k: bytes, needs_name: b
     # только освободится очередь (см. pending_utterances ниже).
     lock = utterance_locks.setdefault(guild_id, asyncio.Lock())
     if lock.locked():
-        pending_utterances.setdefault(guild_id, {})[uid] = (pcm16k, needs_name)
+        pending_utterances.setdefault(guild_id, {})[uid] = (pcm16k, needs_name, preview)
         return
 
     async with lock:
-        await _process_utterance_safe(guild_id, uid, pcm16k, needs_name)
+        await _process_utterance_safe(guild_id, uid, pcm16k, needs_name, preview)
         _touch_activity(guild_id)
         while True:
             pending = pending_utterances.pop(guild_id, None)
             if not pending:
                 break
-            for nxt_uid, (nxt_pcm, required) in pending.items():
-                await _process_utterance_safe(guild_id, nxt_uid, nxt_pcm, required)
+            for nxt_uid, args in pending.items():
+                await _process_utterance_safe(guild_id, nxt_uid, *args)
                 _touch_activity(guild_id)
 
 
-async def _process_utterance_safe(guild_id: int, uid: int, pcm16k: bytes, needs_name: bool):
+async def _process_utterance_safe(guild_id: int, uid: int, pcm16k: bytes, needs_name: bool,
+                                  preview=None):
     """Обёртка с таймаутом: если STT или Ollama зависнут (сеть, нехватка
     VRAM и т.п.) без исключения, лок на гильдию иначе не освободится никогда
     и бот молча перестанет отвечать до перезапуска."""
@@ -317,7 +329,7 @@ async def _process_utterance_safe(guild_id: int, uid: int, pcm16k: bytes, needs_
     token = request_control.current.set(request)
     try:
         await asyncio.wait_for(
-            _process_utterance(guild_id, uid, pcm16k, needs_name), timeout=config.OLLAMA_TIMEOUT_SEC + 15
+            _process_utterance(guild_id, uid, pcm16k, needs_name, preview), timeout=config.OLLAMA_TIMEOUT_SEC + 15
         )
     except asyncio.TimeoutError:
         request.cancel()
@@ -380,8 +392,8 @@ async def idle_watcher(guild: discord.Guild):
         # Фраза, пришедшая под локом генерации idle, сама уже вернулась
         # из handle_utterance. После освобождения лока обязательно запускаем её.
         pending = pending_utterances.pop(guild_id, {})
-        for uid, (pcm, required) in pending.items():
-            await handle_utterance(guild_id, uid, pcm, required)
+        for uid, args in pending.items():
+            await handle_utterance(guild_id, uid, *args)
         _touch_activity(guild_id)
 
 
@@ -389,9 +401,18 @@ def _make_sink(guild: discord.Guild) -> VoiceSink:
     guild_id = guild.id
     speaker = speakers[guild_id]
 
-    async def on_utt(uid: int, pcm: bytes):
+    async def prefetch(uid: int, pcm: bytes):
+        if speakers.get(guild_id) is not speaker:
+            return None
+        try:
+            return await _transcribe(pcm, _requires_name(guild_id, uid))
+        except Exception as exc:
+            print(f"[stt] Предварительное распознавание не удалось: {exc!r}")
+            return None
+
+    async def on_utt(uid: int, pcm: bytes, preview=None):
         if speakers.get(guild_id) is speaker:
-            await handle_utterance(guild_id, uid, pcm)
+            await handle_utterance(guild_id, uid, pcm, preview=preview)
 
     def on_pause(uid: int):
         if (not config.LIVE_BACKCHANNELS or speakers.get(guild_id) is not speaker
@@ -402,8 +423,11 @@ def _make_sink(guild: discord.Guild) -> VoiceSink:
             return
         speaker.acknowledge(llm.get_reply_language(str(uid)))
 
+    # Из потока Discord только читаем ID. Полная проверка режима и обращения
+    # остаётся в asyncio при обработке распознанной фразы.
     return VoiceSink(bot.loop, on_utt, lambda: speaker.speaking,
-                     bot_id=bot.user.id, full_duplex=config.VOICE_FULL_DUPLEX, on_pause=on_pause)
+                     bot_id=bot.user.id, full_duplex=config.VOICE_FULL_DUPLEX, on_pause=on_pause,
+                     is_live=lambda uid: voice_modes.get(guild_id) == uid, prefetch=prefetch)
 
 
 async def _receive_voice(guild: discord.Guild, speaker: Speaker, ready: asyncio.Event):
@@ -510,8 +534,8 @@ async def _join_channel(
             except Exception as e:
                 print(f"[voice] Не удалось сгенерировать реплику при входе: {e}")
             if speakers.get(guild.id) is speaker:
-                for uid, (pcm, required) in pending_utterances.pop(guild.id, {}).items():
-                    await handle_utterance(guild.id, uid, pcm, required)
+                for uid, args in pending_utterances.pop(guild.id, {}).items():
+                    await handle_utterance(guild.id, uid, *args)
     finally:
         _joining_guilds.discard(guild.id)
 
@@ -706,8 +730,8 @@ async def sing_cmd(ctx: commands.Context):
         await ctx.send("Не удалось подготовить песенку. Подробности в логе.")
     finally:
         pending = pending_utterances.pop(guild_id, {})
-        for uid, (pcm, required) in pending.items():
-            await handle_utterance(guild_id, uid, pcm, required)
+        for uid, args in pending.items():
+            await handle_utterance(guild_id, uid, *args)
 
 
 @bot.command(name="language", aliases=["lang", "язык"])

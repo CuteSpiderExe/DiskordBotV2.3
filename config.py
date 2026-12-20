@@ -65,6 +65,8 @@ WHISPER_CPU_THREADS = int(os.getenv("WHISPER_CPU_THREADS", "8"))
 WHISPER_DEVICE = os.getenv("WHISPER_DEVICE", "auto").lower()
 WHISPER_CUDA_LIB = _path(os.getenv("WHISPER_CUDA_LIB", "qwen_tts_trial/env/Lib/site-packages/torch/lib"))
 WHISPER_BEAM_SIZE = max(1, int(os.getenv("WHISPER_BEAM_SIZE", "5")))
+WHISPER_FAST_MAX_SEC = max(0.0, float(os.getenv("WHISPER_FAST_MAX_SEC", "8")))
+WHISPER_PREFETCH_SEC = max(0.0, float(os.getenv("WHISPER_PREFETCH_SEC", "0.35")))
 WHISPER_HOTWORDS = os.getenv("WHISPER_HOTWORDS", "Ари, шёпотом, спой")
 
 # --- TTS ---
@@ -100,6 +102,7 @@ LIVE_BACKCHANNELS = os.getenv("LIVE_BACKCHANNELS", "true").lower() in {"1", "tru
 LIVE_BACKCHANNEL_MIN_SEC = float(os.getenv("LIVE_BACKCHANNEL_MIN_SEC", "4"))
 LIVE_BACKCHANNEL_INTERVAL_SEC = float(os.getenv("LIVE_BACKCHANNEL_INTERVAL_SEC", "10"))
 SILENCE_LIMIT_SEC = float(os.getenv("SILENCE_LIMIT_SEC", "0.8"))
+LIVE_SILENCE_SEC = max(0.0, float(os.getenv("LIVE_SILENCE_SEC", "0.55")))
 REQUIRE_WAKE_WORD = os.getenv("REQUIRE_WAKE_WORD", "false").lower() in {"1", "true", "yes", "on"}
 # При REQUIRE_WAKE_WORD проверяем обращение к Ари и во время её ответа.
 # Само срабатывание VAD не прерывает воспроизведение.

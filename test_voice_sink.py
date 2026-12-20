@@ -68,6 +68,55 @@ class VoiceSinkTests(unittest.IsolatedAsyncioTestCase):
         await self.drain()
         self.assertEqual(self.results, [(1, b''.join(frames))])
 
+    async def test_shorter_wait_only_for_the_selected_live_participant(self):
+        self.sink.is_live = lambda uid: uid == 1
+        with patch.multiple(voice_sink.config, LIVE_SILENCE_SEC=.55, LIVE_BACKCHANNEL_MIN_SEC=4):
+            for uid in (1, 2):
+                self.sink._accept_frame(uid, self.speech, 10)
+                self.sink._accept_frame(uid, self.speech, 10.02)
+                self.sink._expire(10.56)
+                self.assertTrue(self.sink.speaking[uid])
+                self.sink._expire(10.58)
+                self.assertEqual(self.sink.speaking[uid], uid == 2)
+                self.sink._expire(11.05)
+        await self.drain()
+        self.assertEqual(self.results, [(1, self.speech * 2), (2, self.speech * 2)])
+
+    async def test_buffered_silence_in_live_uses_same_threshold_as_missing_packets(self):
+        self.sink.is_live = lambda uid: True
+        with patch.multiple(voice_sink.config, LIVE_SILENCE_SEC=.55, LIVE_BACKCHANNEL_MIN_SEC=4):
+            for frame in [self.speech] * 2 + [self.quiet] * 27:
+                self.sink._accept_frame(1, frame, 1)
+            self.assertTrue(self.sink.speaking[1])
+            self.sink._accept_frame(1, self.quiet, 1)
+            self.assertFalse(self.sink.speaking[1])
+            self.sink._expire(3)
+        await self.drain()
+        self.assertEqual(self.results, [(1, self.speech * 2 + self.quiet * 28)])
+
+    async def test_live_keeps_full_pause_after_hesitation_for_long_speech_and_when_disabled(self):
+        self.sink.is_live = lambda uid: True
+        with patch.multiple(voice_sink.config, LIVE_SILENCE_SEC=.55, LIVE_BACKCHANNEL_MIN_SEC=4):
+            self.sink._accept_frame(1, self.speech, 1)
+            self.sink._accept_frame(1, self.speech, 1.3)
+            self.sink._expire(2)
+            self.assertTrue(self.sink.speaking[1])
+            self.sink._expire(2.4)
+            for i in range(205):
+                self.sink._accept_frame(1, self.speech, 3 + i * .02)
+            self.sink._expire(7.8)
+            self.assertTrue(self.sink.speaking[1])
+            self.sink._expire(8.2)
+            self.sink._accept_frame(1, self.speech, 9)
+            self.sink._accept_frame(1, self.speech, 9.02)
+            self.assertEqual(self.sink._silence_limit(1), .55)
+            with patch.object(voice_sink.config, 'LIVE_SILENCE_SEC', 0):
+                self.sink._expire(9.8)
+                self.assertTrue(self.sink.speaking[1])
+                self.sink._expire(10.1)
+        await self.drain()
+        self.assertEqual(self.results, [(1, self.speech * 2), (1, self.speech * 205), (1, self.speech * 2)])
+
     async def test_listening_pause_preserves_entire_phrase_and_fires_once(self):
         self.sink.on_pause = lambda uid: None
         with patch.object(voice_sink.config, 'LIVE_BACKCHANNEL_MIN_SEC', 4):
@@ -122,6 +171,46 @@ class VoiceSinkTests(unittest.IsolatedAsyncioTestCase):
         self.sink._expire(100)
         await self.drain()
         self.assertEqual(self.results, [(1, self.speech * 2)])
+
+    async def test_preview_is_discarded_if_even_one_more_frame_arrives(self):
+        from unittest.mock import AsyncMock
+        for tail in (self.speech, self.quiet):
+            self.sink.prefetch = AsyncMock(return_value='partial')
+            now = voice_sink.time.monotonic()
+            for _ in range(2):
+                self.sink._accept_frame(1, self.speech, now)
+            with patch.multiple(voice_sink.config, WHISPER_PREFETCH_SEC=.35,
+                                WHISPER_FAST_MAX_SEC=8, LIVE_BACKCHANNEL_MIN_SEC=4):
+                self.sink._start_preview(now + .45)
+                self.assertFalse(self.sink._previews)
+                self.sink._start_preview(now + .67)
+                await self.drain()
+                self.sink._accept_frame(1, tail, now + .74)
+                self.sink._start_preview(now + 1.42)
+                self.sink._expire(now + 2)
+            await self.drain()
+            self.sink.prefetch.assert_awaited_once_with(1, self.speech * 2)
+            self.assertEqual(self.results.pop(), (1, self.speech * 2 + tail))
+            self.assertFalse(self.sink._previews)
+
+    async def test_sink_cleanup_cancels_outstanding_preview(self):
+        waiting = asyncio.Event()
+
+        async def prepare(uid, pcm):
+            await waiting.wait()
+        self.sink.prefetch = prepare
+        now = voice_sink.time.monotonic()
+        for _ in range(2):
+            self.sink._accept_frame(1, self.speech, now)
+        with patch.multiple(voice_sink.config, WHISPER_PREFETCH_SEC=.35,
+                            WHISPER_FAST_MAX_SEC=8, LIVE_BACKCHANNEL_MIN_SEC=4):
+            self.sink._start_preview(now + .7)
+        task = self.sink._previews[1]
+        await asyncio.sleep(0)
+        self.sink.cleanup()
+        await self.drain()
+        self.assertTrue(task.cancelled())
+        self.assertFalse(self.results)
 
     async def test_half_duplex_flushes_accepted_phrase_and_discards_playback(self):
         self.sink.full_duplex = False

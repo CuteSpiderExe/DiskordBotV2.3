@@ -165,6 +165,39 @@ class DuplexTests(unittest.IsolatedAsyncioTestCase):
             self.tts.assert_called_once_with('Новый ответ.')
             choose.assert_called_once()
 
+    async def test_live_preview_does_not_interrupt_or_answer_before_endpoint(self):
+        with patch.multiple(ari.config, SILENCE_LIMIT_SEC=1, LIVE_SILENCE_SEC=.6,
+                            WHISPER_PREFETCH_SEC=.35, WHISPER_FAST_MAX_SEC=8, LIVE_BACKCHANNEL_MIN_SEC=4):
+            await ari._join_channel(self.guild, self.channel, announce=False)
+            await ari.live_cmd.callback(self.context(2))
+            self.stt.transcribe_pcm16.return_value = 'Как дела?'
+            speaker = ari.speakers[1]
+            await speaker.say('Предыдущая реплика.')
+            await wait_until(self.vc.is_playing)
+            previous = self.vc.source
+            await asyncio.to_thread(send_pcm, self.vc, self.phrase)
+            await wait_until(lambda: self.stt.transcribe_pcm16.called)
+            self.assertIs(self.vc.source, previous)
+            self.llm.stream_sentences.assert_not_called()
+            await wait_until(lambda: self.tts.call_count == 2)
+            self.stt.transcribe_pcm16.assert_called_once()
+            self.assertFalse(self.stt.transcribe_pcm16.call_args.kwargs['require_wake_word'])
+            self.llm.stream_sentences.assert_called_once()
+
+    async def test_normal_preview_keeps_name_requirement_if_live_enabled_mid_pause(self):
+        with patch.multiple(ari.config, SILENCE_LIMIT_SEC=.85, LIVE_SILENCE_SEC=.55,
+                            WHISPER_PREFETCH_SEC=.35, WHISPER_FAST_MAX_SEC=8, LIVE_BACKCHANNEL_MIN_SEC=4):
+            await ari._join_channel(self.guild, self.channel, announce=False)
+            self.stt.transcribe_pcm16.return_value = 'Разговор без имени'
+            await asyncio.to_thread(send_pcm, self.vc, self.phrase)
+            await wait_until(lambda: self.stt.transcribe_pcm16.called)
+            self.assertTrue(self.stt.transcribe_pcm16.call_args.kwargs['require_wake_word'])
+            await ari.live_cmd.callback(self.context(2))
+            await wait_until(lambda: 1 in ari.utterance_locks and not ari.utterance_locks[1].locked()
+                             and not self.vc._reader.sink.speaking[2])
+            self.stt.transcribe_pcm16.assert_called_once()
+            self.llm.stream_sentences.assert_not_called()
+
     async def test_reactions_follow_live_owner_language_and_normal_cancels_playback(self):
         with (patch.object(ari.config, 'LIVE_BACKCHANNELS', True),
               patch.object(ari.listening, 'choose', return_value=('うん。', self.phrase * 4)) as choose):
