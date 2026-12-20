@@ -22,7 +22,7 @@ import config
 
 class VoiceSink(discord.sinks.Sink):
     def __init__(self, loop: asyncio.AbstractEventLoop, on_utterance, is_bot_speaking,
-                 *, bot_id: int | None = None, full_duplex: bool = True):
+                 *, bot_id: int | None = None, full_duplex: bool = True, on_pause=None):
         """
         on_utterance(uid: int, pcm16k_mono: bytes) — корутина, вызывается когда
             пользователь закончил фразу;
@@ -35,6 +35,8 @@ class VoiceSink(discord.sinks.Sink):
         self.is_bot_speaking = is_bot_speaking
         self.bot_id = bot_id
         self.full_duplex = full_duplex
+        self.on_pause = on_pause
+        self._reported_pause: set[int] = set()
         self._overlap: set[int] = set()
 
         # write вызывается потоком Discord, watchdog — из asyncio.
@@ -113,6 +115,7 @@ class VoiceSink(discord.sinks.Sink):
             vad = self.vads[uid] = webrtcvad.Vad(3)
         is_speech = vad.is_speech(frame, config.VAD_SAMPLE_RATE)
         if is_speech:
+            self._reported_pause.discard(uid)
             if playing:
                 self._overlap.add(uid)
             if not self.speaking[uid]:
@@ -140,6 +143,7 @@ class VoiceSink(discord.sinks.Sink):
         voiced_bytes = self._speech_bytes.pop(uid, 0)
         self._last_frame_ts.pop(uid, None)
         self._silence_ms.pop(uid, None)
+        self._reported_pause.discard(uid)
         overlapped = uid in self._overlap
         self._overlap.discard(uid)
         if voiced_bytes >= min_bytes:
@@ -148,13 +152,31 @@ class VoiceSink(discord.sinks.Sink):
                       f"audio={len(pcm) / (2 * config.VAD_SAMPLE_RATE):.2f}s")
             asyncio.run_coroutine_threadsafe(self.on_utterance(uid, pcm), self.loop)
 
+    def _pause_duration(self, uid, now):
+        return self._silence_ms[uid] / 1000 + (now - self._last_frame_ts[uid])
+
     def _expire(self, now):
         # Пока поступают кадры, считаем паузу по длительности PCM. Если
         # Discord замолчал, добавляем только время с последнего кадра.
         # Задержки обработки предыдущих пакетов не растягивают паузу.
-        for uid, last_frame in list(self._last_frame_ts.items()):
-            if self._silence_ms[uid] / 1000 + (now - last_frame) >= config.SILENCE_LIMIT_SEC:
+        for uid in list(self._last_frame_ts):
+            if self._pause_duration(uid, now) >= config.SILENCE_LIMIT_SEC:
                 self._finalize(uid)
+
+    def _listening_pause(self, now):
+        """Один сигнал на короткую паузу. Фраза остаётся в буфере до обычного конца."""
+        if not self.full_duplex or self.on_pause is None or len(self._last_frame_ts) != 1:
+            return None
+        uid = next(iter(self._last_frame_ts))
+        if uid in self._reported_pause:
+            return None
+        if self._speech_bytes[uid] < config.LIVE_BACKCHANNEL_MIN_SEC * config.VAD_SAMPLE_RATE * 2:
+            return None
+        gap = self._pause_duration(uid, now)
+        if .16 <= gap < min(.42, config.SILENCE_LIMIT_SEC - .25):
+            self._reported_pause.add(uid)
+            return uid
+        return None
 
     def _pause_capture(self):
         # Не склеиваем речь до и после ответа; уже принятую фразу отдаём STT.
@@ -178,8 +200,16 @@ class VoiceSink(discord.sinks.Sink):
                     return
                 if not self.full_duplex and self.is_bot_speaking():
                     self._pause_capture()
-                else:
-                    self._expire(time.monotonic())
+                    continue
+                now = time.monotonic()
+                self._expire(now)
+                uid = self._listening_pause(now)
+            # Код плеера не должен удерживать блокировку потока Discord.
+            if uid is not None:
+                try:
+                    self.on_pause(uid)
+                except Exception as exc:
+                    print(f"[live] Ошибка короткой реакции: {exc!r}")
 
     def cleanup(self):
         with self._lock:
@@ -187,6 +217,7 @@ class VoiceSink(discord.sinks.Sink):
                 return
             self.finished = True
             self._overlap.clear()
+            self._reported_pause.clear()
             self.buffers.clear()
             self._last_frame_ts.clear()
             self._silence_ms.clear()

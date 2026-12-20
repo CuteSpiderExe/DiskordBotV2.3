@@ -127,7 +127,16 @@ def main():
                     params = dict(text=request["text"], language=language,
                         speaker=request["speaker"], instruct=delivery_instruction(style, language),
                         temperature=0.8, top_p=0.9, max_new_tokens=args.max_tokens)
-                    if short:
+                    if style == "listening":
+                        # A listening cue must fit a brief pause. Never retry an
+                        # overlong take with the token budget of a full answer.
+                        limit = min(24, args.max_tokens)
+                        wavs, rate = model.generate_custom_voice(
+                            **{**params, "max_new_tokens": limit})
+                        if len(wavs[0]) / rate >= (limit - 1) / 12.5:
+                            send({"pcm": ""})
+                            continue
+                    elif short:
                         # 12.5 codec frames/sec. Retry a runaway take, never play a cut fragment.
                         limit = min(64, args.max_tokens)
                         wavs, rate = model.generate_custom_voice(

@@ -2,6 +2,7 @@
 
 import asyncio
 import re
+import tempfile
 import threading
 import time
 import unittest
@@ -86,6 +87,77 @@ class DuplexTests(unittest.IsolatedAsyncioTestCase):
 
     def context(self, uid):
         return SimpleNamespace(guild=self.guild, author=SimpleNamespace(id=uid), send=AsyncMock())
+
+    async def test_live_acknowledgement_keeps_recording_until_single_final_answer(self):
+        with (patch.multiple(ari.config, LIVE_BACKCHANNELS=True, SILENCE_LIMIT_SEC=.8,
+                             LIVE_BACKCHANNEL_MIN_SEC=.1, LIVE_BACKCHANNEL_INTERVAL_SEC=10),
+              patch.object(ari.listening, 'choose', return_value=('Угу.', self.phrase * 2)) as choose):
+            await ari._join_channel(self.guild, self.channel, announce=False)
+            await ari.live_cmd.callback(self.context(2))
+            reader = self.vc._reader
+            await asyncio.to_thread(send_pcm, self.vc, self.phrase)
+            await wait_until(self.vc.is_playing)
+            choose.assert_called_once_with('Russian', None)
+            self.stt.transcribe_pcm16.assert_not_called()
+            self.llm.stream_sentences.assert_not_called()
+            self.tts.assert_not_called()
+            self.assertTrue(self.vc.is_recording())
+            self.stt.transcribe_pcm16.return_value = 'Первая часть и продолжение.'
+            await asyncio.to_thread(send_pcm, self.vc, self.phrase)
+            await wait_until(lambda: self.tts.called)
+            self.assertIs(self.vc._reader, reader)
+            self.assertEqual(self.stt.transcribe_pcm16.call_count, 1)
+            self.assertGreater(len(self.stt.transcribe_pcm16.call_args.args[0]), .4 * 32000)
+            self.llm.stream_sentences.assert_called_once()
+            self.tts.assert_called_once_with('Новый ответ.')
+            choose.assert_called_once()
+
+    async def test_reactions_follow_live_owner_language_and_normal_cancels_playback(self):
+        with (patch.object(ari.config, 'LIVE_BACKCHANNELS', True),
+              patch.object(ari.listening, 'choose', return_value=('うん。', self.phrase * 4)) as choose):
+            await ari._join_channel(self.guild, self.channel, announce=False)
+            pause = self.vc._reader.sink.on_pause
+            pause(2)
+            await ari.live_cmd.callback(self.context(2))
+            pause(3)
+            with patch.object(ari.config, 'LIVE_BACKCHANNELS', False):
+                pause(2)
+            async with ari.utterance_locks.setdefault(1, asyncio.Lock()):
+                pause(2)
+            choose.assert_not_called()
+            self.llm.get_reply_language.return_value = 'Japanese'
+            pause(2)
+            await wait_until(self.vc.is_playing)
+            choose.assert_called_once_with('Japanese', None)
+            await ari.normal_cmd.callback(self.context(2))
+            await wait_until(lambda: not self.vc.is_playing(), .5)
+            self.assertTrue(self.vc.is_recording())
+            self.tts.assert_not_called()
+
+    async def test_local_cue_cache_is_separate_by_voice_and_language(self):
+        with (tempfile.TemporaryDirectory() as tmp,
+              patch.multiple(ari.config, BASE_DIR=tmp, TTS_ENGINE='qwen', QWEN_SPEAKER='Ono_Anna'),
+              patch.multiple(ari.listening, _clips={}, _last_answer=0),
+              patch.object(ari.tts, 'synthesize_listening', return_value=self.phrase) as synth):
+            await ari.listening.prepare()
+            self.assertTrue(synth.called)
+            ari.listening._clips.clear()
+            synth.reset_mock()
+            await ari.listening.prepare()
+            synth.assert_not_called()
+            a = ari.listening.choose('Russian', None)
+            b = ari.listening.choose('Russian', a[0])
+            self.assertNotEqual(a[0], b[0])
+            self.assertIn(ari.listening.choose('Japanese', None)[0], ('うん。', 'うんうん。', 'はい。'))
+            ari.config.QWEN_SPEAKER = 'Vivian'
+            self.assertIsNone(ari.listening.choose('Russian', None))
+
+    def test_silent_and_overlong_cues_are_rejected_whole(self):
+        self.assertFalse(ari.listening._soft_clip(bytes(48000)))
+        self.assertFalse(ari.listening._soft_clip(self.phrase * 5))
+        clip = ari.listening._soft_clip(bytes(48000) + self.phrase + bytes(48000))
+        self.assertGreaterEqual(len(clip), len(self.phrase))
+        self.assertLess(len(clip), len(self.phrase) + 15000)
 
     async def test_live_commands_through_discord_chat_parser(self):
         await ari._join_channel(self.guild, self.channel, announce=False)

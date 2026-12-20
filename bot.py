@@ -26,6 +26,7 @@ from discord.ext import commands
 
 import config
 import discord_tools
+import listening
 import llm
 import request_control
 import stt
@@ -122,6 +123,8 @@ async def on_ready():
                 try:
                     await asyncio.to_thread(warmup)
                     print(f"[{label}] Модель прогрета, готова к запросам.")
+                    if label == "tts":
+                        listening.schedule_preparation()
                 except Exception as e:
                     print(f"[{label}] Не удалось прогреть модель: {e}")
 
@@ -174,6 +177,8 @@ def _live_owner(guild_id: int) -> int | None:
         channel = speaker.vc.channel if speaker else None
         if channel is None or owner not in channel.voice_states:
             voice_modes[guild_id] = None
+            if speaker:
+                speaker.cancel_backchannel()
             return None
     return owner
 
@@ -388,8 +393,17 @@ def _make_sink(guild: discord.Guild) -> VoiceSink:
         if speakers.get(guild_id) is speaker:
             await handle_utterance(guild_id, uid, pcm)
 
+    def on_pause(uid: int):
+        if (not config.LIVE_BACKCHANNELS or speakers.get(guild_id) is not speaker
+                or _live_owner(guild_id) != uid):
+            return
+        lock = utterance_locks.get(guild_id)
+        if (lock and lock.locked()) or pending_utterances.get(guild_id):
+            return
+        speaker.acknowledge(llm.get_reply_language(str(uid)))
+
     return VoiceSink(bot.loop, on_utt, lambda: speaker.speaking,
-                     bot_id=bot.user.id, full_duplex=config.VOICE_FULL_DUPLEX)
+                     bot_id=bot.user.id, full_duplex=config.VOICE_FULL_DUPLEX, on_pause=on_pause)
 
 
 async def _receive_voice(guild: discord.Guild, speaker: Speaker, ready: asyncio.Event):
@@ -516,6 +530,9 @@ async def on_voice_state_update(
     owner = voice_modes.get(guild_id)
     if owner is not None and member.id in (owner, bot.user.id):
         voice_modes[guild_id] = None
+        speaker = speakers.get(guild_id)
+        if speaker:
+            speaker.cancel_backchannel()
         print(f"[voice] Live завершён при смене канала, guild={guild_id}")
 
 
@@ -580,6 +597,7 @@ async def _voice_mode_command(ctx: commands.Context, action: str):
                    "Остальным нужно позвать меня по имени. Для выхода введи `ari!normal`.")
     else:
         voice_modes[guild_id] = None
+        speaker.cancel_backchannel()
         message = "**Normal** включён. Теперь все обращаются ко мне по имени."
     await ctx.send(message, allowed_mentions=discord.AllowedMentions.none())
 
@@ -666,8 +684,17 @@ async def language_cmd(ctx: commands.Context, language: str = None):
     llm.set_reply_language(key, selected)
     if ctx.guild is not None:
         conversation_languages[ctx.guild.id] = selected
+        speaker = speakers.get(ctx.guild.id)
+        if speaker and voice_modes.get(ctx.guild.id) == ctx.author.id:
+            speaker.cancel_backchannel()
     await ctx.send(f"Буду отвечать тебе голосом на языке: **{names[selected]}**. "
                    "Настройка действует до перезапуска; входящая речь — русская.")
+
+
+def _voice_changed():
+    for speaker in speakers.values():
+        speaker.cancel_backchannel()
+    listening.schedule_preparation()
 
 
 @bot.command(name="voice", aliases=["голос"])
@@ -679,6 +706,7 @@ async def voice_cmd(ctx: commands.Context, speaker_name: str = None):
             await ctx.send(f"Текущий голос: **{config.QWEN_SPEAKER}** (Qwen). Доступны: {', '.join(valid.values())}")
         elif speaker_name.lower() in valid:
             config.QWEN_SPEAKER = valid[speaker_name.lower()]
+            _voice_changed()
             await ctx.send(f"Голос сменён на **{config.QWEN_SPEAKER}** для всех собеседников до перезапуска.")
         else:
             await ctx.send(f"Доступны: {', '.join(valid.values())}")
@@ -688,6 +716,7 @@ async def voice_cmd(ctx: commands.Context, speaker_name: str = None):
         await ctx.send(f"Текущий голос: **{config.SILERO_SPEAKER}**. Доступны: {', '.join(valid)}")
     elif speaker_name in valid:
         config.SILERO_SPEAKER = speaker_name
+        _voice_changed()
         await ctx.send(f"Голос сменён на **{speaker_name}**.")
     else:
         await ctx.send(f"Доступны: {', '.join(valid)}")

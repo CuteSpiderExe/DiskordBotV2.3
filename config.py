@@ -95,6 +95,9 @@ DISCORD_SAMPLE_RATE = 48000   # PCM, который отдаёт/принима�
 VAD_SAMPLE_RATE = 16000       # webrtcvad поддерживает 8/16/32/48 кГц; Whisper любит 16k
 FRAME_MS = 20
 VOICE_FULL_DUPLEX = os.getenv("VOICE_FULL_DUPLEX", "true").lower() in {"1", "true", "yes", "on"}
+LIVE_BACKCHANNELS = os.getenv("LIVE_BACKCHANNELS", "true").lower() in {"1", "true", "yes", "on"}
+LIVE_BACKCHANNEL_MIN_SEC = float(os.getenv("LIVE_BACKCHANNEL_MIN_SEC", "4"))
+LIVE_BACKCHANNEL_INTERVAL_SEC = float(os.getenv("LIVE_BACKCHANNEL_INTERVAL_SEC", "10"))
 SILENCE_LIMIT_SEC = float(os.getenv("SILENCE_LIMIT_SEC", "0.8"))
 REQUIRE_WAKE_WORD = os.getenv("REQUIRE_WAKE_WORD", "false").lower() in {"1", "true", "yes", "on"}
 # При REQUIRE_WAKE_WORD проверяем обращение к Ари и во время её ответа.

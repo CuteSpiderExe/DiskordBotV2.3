@@ -68,6 +68,35 @@ class VoiceSinkTests(unittest.IsolatedAsyncioTestCase):
         await self.drain()
         self.assertEqual(self.results, [(1, b''.join(frames))])
 
+    async def test_listening_pause_preserves_entire_phrase_and_fires_once(self):
+        self.sink.on_pause = lambda uid: None
+        with patch.object(voice_sink.config, 'LIVE_BACKCHANNEL_MIN_SEC', 4):
+            for i in range(199):
+                self.sink._accept_frame(1, self.speech, i * .02)
+            self.assertIsNone(self.sink._listening_pause(4.2))
+            self.sink._accept_frame(1, self.speech, 4.3)
+            for i in range(10):
+                self.sink._accept_frame(1, self.quiet, 4.32 + i * .02)
+            self.assertEqual(self.sink._listening_pause(4.5), 1)
+            self.assertIsNone(self.sink._listening_pause(4.6))
+            self.sink._accept_frame(1, self.speech, 4.7, playing=True)
+            self.assertIsNone(self.sink._listening_pause(4.75))
+            self.assertIsNone(self.sink._listening_pause(5.3))
+            self.assertFalse(self.results)
+            self.sink._expire(6)
+        await self.drain()
+        self.assertEqual(self.results, [(1, self.speech * 200 + self.quiet * 10 + self.speech)])
+
+    async def test_no_listening_pause_for_half_duplex_or_multiple_people(self):
+        self.sink.on_pause = lambda uid: None
+        with patch.object(voice_sink.config, 'LIVE_BACKCHANNEL_MIN_SEC', .02):
+            self.sink.full_duplex = False
+            self.sink._accept_frame(1, self.speech, 0)
+            self.assertIsNone(self.sink._listening_pause(.2))
+            self.sink.full_duplex = True
+            self.sink._accept_frame(2, self.speech, .15)
+            self.assertIsNone(self.sink._listening_pause(.2))
+
     async def test_users_have_independent_detectors_and_buffers(self):
         for uid in (1, 2, 1, 2):
             self.sink._accept_frame(uid, self.speech, .1)

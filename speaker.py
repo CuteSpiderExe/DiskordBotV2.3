@@ -4,13 +4,23 @@
 
 import asyncio
 import io
+import random
 import threading
 import time
+from typing import NamedTuple
 
 import discord
 
-import tts
+import config
+import listening
 import request_control
+import tts
+
+
+class _Backchannel(NamedTuple):
+    text: str
+    pcm: bytes
+    expires: float
 
 
 class _RawPCM(discord.AudioSource):
@@ -69,6 +79,9 @@ class Speaker:
         self.loop = loop
         self.queue: asyncio.Queue = asyncio.Queue()
         self._playback: tuple[_RawPCM, asyncio.Event] | None = None
+        self._cue: _Backchannel | None = None
+        self._last_cue = None
+        self._next_cue_at = 0.0
         self._closed = False
         self._epoch = 0
         self._synthesizing = 0
@@ -90,7 +103,29 @@ class Speaker:
 
     async def say(self, sentence: str):
         if not self._closed:
+            self.cancel_backchannel()
             await self.queue.put(sentence)
+
+    def acknowledge(self, language: str):
+        """Занять только свободный плеер. В паузе используем готовый звук из ОЗУ."""
+        now = time.monotonic()
+        if (self._closed or self.busy or now < self._next_cue_at
+                or not self.vc.is_connected() or self.vc.is_playing()):
+            return
+        clip = listening.choose(language, self._last_cue)
+        if clip is None:
+            return
+        text, pcm = clip
+        self._last_cue = text
+        self._next_cue_at = now + config.LIVE_BACKCHANNEL_INTERVAL_SEC * random.uniform(1, 1.4)
+        self._cue = _Backchannel(text, pcm, now + .15)
+        self.queue.put_nowait(self._cue)
+
+    def cancel_backchannel(self):
+        if self._cue is not None:
+            self._cue = None
+            if self._playback is not None:
+                self._playback[0].cancel()
 
     def say_threadsafe(self, sentence: str):
         if self._closed:
@@ -107,6 +142,7 @@ class Speaker:
     async def interrupt(self):
         """Отменить синтез и остановить только исходящий звук."""
         self._epoch += 1
+        self.cancel_backchannel()
         for request in tuple(self._tts_requests):
             request.cancel()
         while not self.queue.empty():
@@ -143,6 +179,7 @@ class Speaker:
             self.queue.task_done()
             return b""
         self._synthesizing += 1
+        listening.prioritize_answer()
         request = request_control.Request()
         self._tts_requests.add(request)
         token = request_control.current.set(request)
@@ -161,6 +198,7 @@ class Speaker:
     async def _worker(self):
         while not self._closed:
             epoch = self._epoch
+            cue = None
             try:
                 if self._prefetch_task is not None:
                     # Уже начали синтезировать эту фразу заранее, пока играла
@@ -174,7 +212,18 @@ class Speaker:
                 else:
                     sentence = await self.queue.get()
                     epoch = self._epoch
-                    pcm = await self._synthesize(sentence)
+                    if isinstance(sentence, _Backchannel):
+                        self.queue.task_done()
+                        cue = sentence
+                        if self._cue is not cue:
+                            continue
+                        if time.monotonic() > cue.expires or not self.queue.empty():
+                            self._cue = None
+                            continue
+                        sentence, pcm = cue.text, cue.pcm
+                        print(f"[live reaction] {sentence}")
+                    else:
+                        pcm = await self._synthesize(sentence)
             except request_control.RequestCancelled:
                 print("[tts cancelled] Устаревший синтез остановлен.")
                 continue
@@ -210,10 +259,10 @@ class Speaker:
                 print(f"[play start] {sentence}")
                 try:
                     await asyncio.wait_for(
-                        asyncio.to_thread(self.vc.play, source, after=_after), timeout=5.0
+                        asyncio.to_thread(self.vc.play, source, after=_after), timeout=.3 if cue else 5.0
                     )
                 except asyncio.TimeoutError:
-                    print("[speaker] vc.play() завис (>5с) — пропускаю фразу.")
+                    print("[speaker] Истекло время запуска воспроизведения, пропускаю фразу.")
                     continue
 
                 # Текущая фраза уже играет — если следующая уже в очереди
@@ -230,14 +279,17 @@ class Speaker:
 
                 duration = len(pcm) / (48000 * 2 * 2)
                 try:
-                    await asyncio.wait_for(done.wait(), timeout=duration + 10.0)
-                    result = "finished" if epoch == self._epoch else "interrupted"
+                    await asyncio.wait_for(done.wait(), timeout=duration + (1.0 if cue else 10.0))
+                    stopped = epoch != self._epoch or (cue is not None and self._cue is not cue)
+                    result = "interrupted" if stopped else "finished"
                     print(f"[play {result}] {sentence}")
                 except asyncio.TimeoutError:
                     print("[speaker] Нет сигнала завершения воспроизведения — останавливаю фразу.")
             except Exception as e:
                 print(f"[speaker] Ошибка синтеза/воспроизведения: {e!r}")
             finally:
+                if cue is not None and self._cue is cue:
+                    self._cue = None
                 if self._playback is not None:
                     # Срабатывает и при таймауте: поток vc.play может
                     # вернуться позже, когда уже обрабатывается новый запрос.

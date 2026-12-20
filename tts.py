@@ -124,6 +124,10 @@ def warmup():
         backend.warmup()
 
 
+def synthesize_listening(text: str) -> bytes:
+    return _synthesize(text, "listening")
+
+
 def synthesize_pcm(text: str) -> bytes:
     """Текст -> сырой PCM 48kHz stereo 16-bit (готовый для discord.PCMAudio)."""
     text = strip_tool_markup(strip_html_markup(text))

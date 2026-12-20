@@ -339,6 +339,33 @@ class SpeakerTests(unittest.IsolatedAsyncioTestCase):
         await self.speaker.close()
         await asyncio.gather(self.speaker._worker_task, return_exceptions=True)
 
+    async def test_real_reply_replaces_pending_listening_cue(self):
+        synth = Mock(return_value=b'full')
+        self.module.tts.synthesize_pcm = synth
+        self.vc.play.side_effect = lambda source, after: after(None)
+        with patch.object(self.module.listening, 'choose', return_value=('Угу.', b'cue')):
+            self.speaker.acknowledge('Russian')
+            await self.speaker.say('Ответ')
+        await asyncio.wait_for(self.speaker.queue.join(), 1)
+        await asyncio.sleep(.04)
+        self.vc.play.assert_called_once()
+        synth.assert_called_once_with('Ответ')
+
+    async def test_expired_cue_is_never_spoken_and_cooldown_is_respected(self):
+        with (patch.object(self.module, 'time', types.SimpleNamespace(monotonic=Mock(return_value=20))) as clock,
+              patch.object(self.module.listening, 'choose', return_value=('Угу.', b'cue')) as pick,
+              patch.object(self.module.config, 'LIVE_BACKCHANNEL_INTERVAL_SEC', 10)):
+            self.speaker.acknowledge('Russian')
+            clock.monotonic.return_value = 20.4
+            await asyncio.wait_for(self.speaker.queue.join(), 1)
+            self.speaker.acknowledge('Russian')
+            self.vc.play.assert_not_called()
+            pick.assert_called_once()
+            clock.monotonic.return_value = 35
+            self.speaker.acknowledge('Russian')
+            pick.assert_called_with('Russian', 'Угу.')
+            await self.speaker.interrupt()
+
     async def test_missing_callback_stops_playback_and_recovers(self):
         original = asyncio.wait_for
         async def short_wait(awaitable, timeout):

@@ -13,6 +13,8 @@ def strip_html_markup(text: str) -> str:
 
 STYLE_INSTRUCTIONS = {
     "normal": "Speak naturally and conversationally in Russian, with clear pronunciation and natural pauses.",
+    "listening": "Speak fluent Russian at a brisk conversational pace. Sound relaxed, "
+                 "warm and attentive. Say the words clearly and briefly.",
     "whisper": "Whisper in Russian throughout, very softly, breathily and conspiratorially.",
     "amused": "Speak in Russian playfully while smiling, with a brief soft natural chuckle.",
     "sigh": "Give a soft audible sigh, then speak in Russian with affectionate resignation.",
