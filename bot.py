@@ -129,7 +129,7 @@ async def on_ready():
         asyncio.create_task(_heartbeat_writer())
 
         async def _warmup():
-            for label, warmup in (("tts", tts.warmup), ("llm", llm.warmup)):
+            for label, warmup in (("tts", tts.warmup), ("llm", llm.warmup), ("stt", stt.warmup)):
                 try:
                     await asyncio.to_thread(warmup)
                     print(f"[{label}] Модель прогрета, готова к запросам.")
@@ -225,7 +225,7 @@ async def _process_utterance(guild_id: int, uid: int, pcm16k: bytes):
             print("[song discarded] Во время подготовки появилась новая активность.")
         return
     member = guild.get_member(uid) if guild else None
-    if member is None and guild is not None:
+    if member is None and guild is not None and llm.needs_voice_tools(text):
         # Без Members Intent (сознательно не запрошен) кэш участников почти
         # никогда не знает того, кто только что заговорил в войсе —
         # fetch_member — прямой REST-запрос, от intents не зависит.
@@ -256,6 +256,7 @@ async def _process_utterance(guild_id: int, uid: int, pcm16k: bytes):
             speaker.say_threadsafe(answer)
 
     await asyncio.to_thread(_stream_worker)
+    llm.schedule_compression(str(uid))
 
 
 async def handle_utterance(guild_id: int, uid: int, pcm16k: bytes):

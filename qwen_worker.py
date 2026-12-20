@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import sys
 import threading
+import queue
 import time
 
 
@@ -86,20 +87,59 @@ def main():
         torch.cuda.synchronize()
         print(f"[warmup] Пробный синтез завершён за {time.monotonic() - started:.1f}s; "
               f"{args.runtime}, cuda, bfloat16, sdpa; аудио не воспроизводится.", flush=True)
-        send({"ready": True})
-        for line in sys.stdin:
+        requests = queue.Queue()
+        cancelled = set()
+        current = [0]
+
+        def read_requests():
+            for line in sys.stdin:
+                message = json.loads(line)
+                if "cancel" in message:
+                    if message["cancel"] >= current[0]:
+                        cancelled.add(message["cancel"])
+                else:
+                    requests.put(message)
+            requests.put(None)
+
+        # Faster 0.5.4 calls this once per codec step, outside CUDA capture.
+        can_cancel = args.runtime == "faster" and hasattr(model.predictor_graph, "run")
+        if can_cancel:
+            predict = model.predictor_graph.run
+
+            def checked_predict(*args, **kwargs):
+                if current[0] in cancelled:
+                    raise InterruptedError("cancelled")
+                return predict(*args, **kwargs)
+
+            model.predictor_graph.run = checked_predict
+        threading.Thread(target=read_requests, daemon=True).start()
+        send({"ready": True, "cancel": can_cancel})
+        while (request := requests.get()) is not None:
+            current[0] = request.get("id", 0)
+            cancelled.difference_update([i for i in cancelled if i < current[0]])
             try:
-                request = json.loads(line)
                 style = request.get("style", "normal")
                 language = request.get("language", "Russian")
                 if language not in ("Russian", "Japanese"):
                     raise ValueError("Unsupported speech language")
                 with torch.inference_mode():
-                    wavs, rate = model.generate_custom_voice(text=request["text"], language=language,
+                    short = args.runtime == "faster" and len(request["text"]) <= 16 and style != "singing"
+                    params = dict(text=request["text"], language=language,
                         speaker=request["speaker"], instruct=delivery_instruction(style, language),
                         temperature=0.8, top_p=0.9, max_new_tokens=args.max_tokens)
+                    if short:
+                        # 12.5 codec frames/sec. Retry a runaway take, never play a cut fragment.
+                        limit = min(64, args.max_tokens)
+                        wavs, rate = model.generate_custom_voice(
+                            **{**params, "max_new_tokens": limit, "do_sample": False})
+                        if len(wavs[0]) / rate >= (limit - 1) / 12.5:
+                            wavs, rate = model.generate_custom_voice(**params)
+                    else:
+                        wavs, rate = model.generate_custom_voice(**params)
                 pcm = stereo48k(wavs[0], rate)
                 send({"pcm": base64.b64encode(pcm).decode("ascii")})
+            except InterruptedError:
+                send({"cancelled": True})
             except Exception as exc:
                 send({"error": str(exc)})
 

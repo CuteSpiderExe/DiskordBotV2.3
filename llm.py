@@ -1,6 +1,9 @@
 """LLM-слой: Ollama со стримингом, персонаж, нарезка потока на предложения."""
 
 import re
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
 from functools import wraps
 import request_control
 from pathlib import Path
@@ -163,7 +166,18 @@ def _opts(**extra) -> dict:
     return o
 
 
-def _system_prompt(key: str, voice: bool, status: str = "", name: str = "") -> str:
+_VOICE_ACTION = re.compile(
+    r"статус|канал|звук|панел|саунд|мем|включ|вруб|проигр|постав|можешь ещё|повтори|"
+    r"мут|микрофон|заглуш|замолч|заткни|выключ|отключ|перетащ|перемест|перекин|"
+    r"переведи|перевести|переброс|верни|перенес|затащ|перетащи|разглуш|сними|"
+    r"сделай|давай ещё|давай еще|отмени|прекрати|останов", re.I)
+
+
+def needs_voice_tools(text):
+    return bool(_VOICE_ACTION.search(text))
+
+
+def _system_prompt(key: str, voice: bool, status: str = "", name: str = "", *, tools=True) -> str:
     if name:
         memory.set_name(key, name)
     persona = PERSONA
@@ -175,6 +189,17 @@ def _system_prompt(key: str, voice: bool, status: str = "", name: str = "") -> s
             "余計な説明、質問返しは不要です。計算には計算結果だけを答えてください。"
             "数字だけでなく「4です。」のように日本語の文にしてください。")
     system = persona + (VOICE_SUFFIX if voice else "") + TOOLS_REMINDER + FOCUS_REMINDER + FACTS_REMINDER
+    if voice and not tools:
+        persona = (persona if get_reply_language(key) == "Japanese" else
+                   "Ты Ари, девушка-ИИ в Discord. Говоришь о себе в женском роде. "
+                   "Отвечай точно. На вопросы о фактах и вычислениях давай только верный ответ, без шуток. "
+                   "В дружеской беседе ты живая, дерзкая, игривая, с лёгким флиртом и сарказмом. "
+                   "На простой вопрос дай только прямой ответ одной фразой, без вступлений и встречного вопроса. "
+                   "По просьбе расскажи законченную историю или объясни подробнее.")
+        system = persona + ("\nТекст для голоса без эмодзи, разметки и описаний действий. Не заявляй о действиях в Discord. "
+                            "Допустимые пометки интонации только по просьбе: [whisper], [amused], [sigh], [sad], [excited].")
+        if get_reply_language(key) == "Russian":
+            system = PERSONA.split("\n\n", 1)[0][:450] + "\n" + system
     if voice:
         language = _reply_languages.get(key, "Russian")
         system += ("\nЯзык ответа: японский. Собеседник говорит по-русски: понимай его русский "
@@ -193,7 +218,7 @@ def _system_prompt(key: str, voice: bool, status: str = "", name: str = "") -> s
         # аргументом — без этой строки модели не от чего оттолкнуться,
         # чтобы понять, кого имеют в виду под "меня"/"себя".
         system += f"\n\nС тобой сейчас говорит: {name}. Если просят про «меня»/«себя» — это она/он."
-    if voice:
+    if voice and tools:
         channels = discord_tools.list_voice_channels()
         if channels:
             # move_member ищет канал по названию — если модель подставит
@@ -212,6 +237,30 @@ def _system_prompt(key: str, voice: bool, status: str = "", name: str = "") -> s
 # --- Сжатие старой истории (вызывается в фоне) ---
 
 
+_summary_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="summary")
+_summary_lock = threading.Lock()
+_summarizing = set()
+
+
+def schedule_compression(key):
+    if not memory.needs_compression(key):
+        return
+    with _summary_lock:
+        if key in _summarizing:
+            return
+        _summarizing.add(key)
+
+    def run():
+        try:
+            compress_history(key)
+        except Exception as exc:
+            print(f"[memory] {exc!r}")
+        finally:
+            with _summary_lock:
+                _summarizing.discard(key)
+    _summary_pool.submit(run)
+
+
 def compress_history(key: str):
     if not memory.needs_compression(key):
         return
@@ -219,8 +268,9 @@ def compress_history(key: str):
     if not old:
         return
     prompt = (
-        "Сожми диалог ниже в краткую заметку (3-5 предложений): кто собеседник, "
+        "Обнови заметку по диалогу, сохрани важные прежние факты (до 700 символов): кто собеседник, "
         "что обсуждали, что важно помнить. Третье лицо, только факты.\n\n"
+        + memory.entry(key)["summary"] + "\n"
         + "\n".join(f"{m['role']}: {m['content']}" for m in old)
     )
     try:
@@ -229,9 +279,10 @@ def compress_history(key: str):
             messages=[{"role": "user", "content": prompt}],
             options=_opts(num_predict=200),
             keep_alive=config.OLLAMA_KEEP_ALIVE,
-            think=config.LLM_THINK,
+            think=False,
         )
-        memory.commit_compression(key, old, resp["message"]["content"].strip())
+        if resp.get("done_reason") != "length":
+            memory.commit_compression(key, old, resp["message"]["content"].strip())
     except request_control.RequestCancelled:
         raise
     except Exception as e:
@@ -292,8 +343,8 @@ def ask(key: str, user_text: str, voice: bool = False, status: str = "", name: s
 
     answer = _sanitize(answer)
     memory.append(key, "assistant", answer)
-    compress_history(key)
     memory.save()
+    schedule_compression(key)
     return answer
 
 
@@ -356,7 +407,15 @@ def _translation_messages(phrase: str):
         {"role": "user", "content": phrase}]
 
 
-def _complete_voice_chunks(messages, *, translation=False):
+def _one_sentence(text):
+    return bool(re.fullmatch(
+        r"(?:(?:слушай|ну|ари|арии|ори|ария|эри)[\s,!.?-]+)*"
+        r"(?:привет(?:ик)?|здравствуй|как (?:у тебя )?дела|как ты|как настроение|"
+        r"как тебя зовут|доброе утро|добрый (?:день|вечер)|спасибо|пока)[\s,.!?]*",
+        text.strip(), re.I))
+
+
+def _complete_voice_chunks(messages, *, translation=False, tools=True, brief=False):
     """Retry token-limited output before any text or tool calls escape."""
     for attempt in range(2):
         budget = config.LLM_MAX_TOKENS if attempt == 0 else max(512, config.LLM_MAX_TOKENS * 2)
@@ -367,17 +426,38 @@ def _complete_voice_chunks(messages, *, translation=False):
                 "Дай законченный короткий ответ на мой последний запрос: максимум 2 предложения. "
                 "Если это история — расскажи её целиком в этих двух предложениях. "
                 "Сохрани выбранный язык ответа."}]
+        started = time.monotonic()
         stream = _client.chat(
             model=config.OLLAMA_MODEL, messages=request_messages,
-            tools=[] if translation else discord_tools.VOICE_TOOLS, options=_opts(num_predict=budget),
+            tools=discord_tools.VOICE_TOOLS if tools and not translation else [], options=_opts(num_predict=budget),
             keep_alive=config.OLLAMA_KEEP_ALIVE, think=False, stream=True)
-        chunks = list(_active_chunks(stream))
+        chunks = []
+        if brief:
+            # Stop decoding only after a complete conversational reply, before TTS.
+            received = ""
+            active = _active_chunks(stream)
+            try:
+                for chunk in active:
+                    chunks.append(chunk)
+                    received += chunk.get("message", {}).get("content") or ""
+                    end = re.search(r"[!?。！？…]+|\.(?!\d)", received)
+                    if end and len(strip_markers(received[:end.start()]).strip()) >= 2:
+                        chunks = [{"message": {"content": received[:end.end()]},
+                                   "done_reason": "sentence"}]
+                        break
+            finally:
+                active.close()
+        else:
+            chunks = list(_active_chunks(stream))
         reason = next((chunk.get("done_reason") for chunk in reversed(chunks)
                        if chunk.get("done_reason")), None)
         stats = chunks[-1] if chunks else {}
         print(f"[llm finish] reason={reason or 'unknown'}; budget={budget}; attempt={attempt + 1}; "
               f"prompt={stats.get('prompt_eval_count')}; generated={stats.get('eval_count')}; "
-              f"context={config.OLLAMA_NUM_CTX}")
+              f"context={config.OLLAMA_NUM_CTX}; wall={time.monotonic()-started:.2f}s; "
+              f"load={(stats.get('load_duration') or 0)/1e9:.2f}s; "
+              f"prefill={(stats.get('prompt_eval_duration') or 0)/1e9:.2f}s; "
+              f"decode={(stats.get('eval_duration') or 0)/1e9:.2f}s")
         if reason != "length":
             return chunks
         print("[llm] Достигнут лимит токенов; обрезанный ответ не озвучивается.")
@@ -413,9 +493,14 @@ def _stream_sentences(
         return
     phrase = _japanese_translation_phrase(user_text)
     translation = phrase is not None
-    messages = [
-        {"role": "system", "content": _system_prompt(key, True, status, name)}
-    ] + memory.entry(key)["recent"]
+    tools = not translation and needs_voice_tools(user_text)
+    messages = []
+    if not translation:
+        history = memory.entry(key)["recent"]
+        messages = [{"role": "system", "content": _system_prompt(key, True, status, name, tools=tools)}]
+        messages += history[-max(1, config.SHORT_HISTORY_LEN):]
+        if len(messages) > 2 and messages[1]["role"] == "assistant":
+            del messages[1]
     if get_reply_language(key) == "Japanese":
         # Old Russian/verbose assistant turns teach the model the wrong format.
         messages = [messages[0]] + [m for m in messages[1:]
@@ -429,7 +514,8 @@ def _stream_sentences(
     final_answer = ""
     try:
         for _ in range(discord_tools.MAX_TOOL_ROUNDS):
-            stream = _complete_voice_chunks(messages, translation=translation)
+            stream = _complete_voice_chunks(messages, translation=translation, tools=tools,
+                                            brief=not tools and not translation and _one_sentence(user_text))
             if get_reply_language(key) == "Japanese" and not any(
                     c.get('message', {}).get('tool_calls') for c in stream):
                 raw = _sanitize(''.join(c.get('message', {}).get('content', '') for c in stream))
@@ -454,7 +540,7 @@ def _stream_sentences(
             for chunk in _active_chunks(stream):
                 msg = chunk.get("message", {})
                 calls = msg.get("tool_calls")
-                if calls:
+                if calls and tools:
                     tool_calls.extend(calls)
                 piece = msg.get("content", "")
                 if not piece:
@@ -504,7 +590,6 @@ def _stream_sentences(
         request = request_control.current.get()
         if final_answer and not (request and request.cancelled.is_set()):
             memory.append(key, "assistant", strip_markers(prepare_voice_answer(key, final_answer)))
-            compress_history(key)
             memory.save()
 
 
@@ -603,7 +688,7 @@ def warmup():
     """Прогревает модель в Ollama (грузит веса в память), чтобы первый
     реальный ответ (приветствие при ari!join или первый вопрос) не платил
     за холодный старт. num_predict=1 — грузим модель, не тратясь на генерацию."""
-    _client.chat(
+    ollama.Client(host=config.OLLAMA_HOST, timeout=max(180, config.OLLAMA_TIMEOUT_SEC)).chat(
         model=config.OLLAMA_MODEL,
         messages=[{"role": "user", "content": "привет"}],
         options=_opts(num_predict=1),

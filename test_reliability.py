@@ -24,6 +24,47 @@ def module(name, path):
 
 
 class MemoryTests(unittest.TestCase):
+    def test_short_greeting_stops_stream_but_story_keeps_going(self):
+        def chunks():
+            yield {'message': {'content': 'Всё отлично!'}}
+            yield {'message': {'content': ' А вот и история.'}}
+        self.client.chat.side_effect = lambda **kw: chunks()
+        self.assertEqual(list(self.llm.stream_sentences('a', 'Слушай, Ари, как дела?')), ['Всё отлично!'])
+        self.assertIn('А вот и история.', ' '.join(self.llm.stream_sentences('a', 'Ари, расскажи историю.')))
+
+    def test_background_summary_preserves_new_turns_and_skips_duplicate_job(self):
+        entered, release = threading.Event(), threading.Event()
+        def summarize(**kwargs):
+            entered.set()
+            release.wait(3)
+            return {'message': {'content': 'Обновлённая заметка'}}
+        self.client.chat.side_effect = summarize
+        try:
+            self.llm.schedule_compression('a')
+            self.assertTrue(entered.wait(2))
+            self.memory.append('a', 'user', 'новый вопрос')
+            self.llm.schedule_compression('a')
+        finally:
+            release.set()
+            self.llm._summary_pool.shutdown(wait=True)
+        self.client.chat.assert_called_once()
+        saved = self.memory.entry('a')
+        self.assertEqual(saved['summary'], 'Обновлённая заметка')
+        self.assertEqual(saved['recent'][-1]['content'], 'новый вопрос')
+
+    def test_only_discord_requests_receive_voice_tools(self):
+        tools = self.llm.discord_tools
+        tools.VOICE_TOOLS = ['voice']
+        tools.list_soundboard_sounds = Mock(return_value=['unique-sound'])
+        self.client.chat.side_effect = lambda **kw: iter([{'message': {'content': 'Хорошо.'}}])
+        list(self.llm.stream_sentences('a', 'Сколько будет два плюс два?'))
+        tools.list_soundboard_sounds.assert_not_called()
+        self.assertEqual(self.client.chat.call_args.kwargs['tools'], [])
+        list(self.llm.stream_sentences('a', 'Включи звук смеха'))
+        call = self.client.chat.call_args.kwargs
+        self.assertEqual(call['tools'], ['voice'])
+        self.assertIn('unique-sound', call['messages'][0]['content'])
+
     def test_japanese_numeric_answer_is_preserved(self):
         self.llm.set_reply_language('a', 'Japanese')
         self.client.chat.return_value = iter([{'message': {'content': '4'}, 'done_reason': 'stop'}])

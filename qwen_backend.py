@@ -9,10 +9,11 @@ import queue
 import subprocess
 import threading
 import time
+from collections import OrderedDict
 import request_control
 
 import config
-from voice_style import speech_language
+from voice_style import speech_language, is_fixed_reaction
 
 
 class QwenBackend:
@@ -20,6 +21,9 @@ class QwenBackend:
         self._lock = threading.Lock()
         self._process = None
         self._responses = None
+        self._cache = OrderedDict()
+        self._sequence = 0
+        self._can_cancel = False
 
     @staticmethod
     def _read_output(stream, responses):
@@ -33,14 +37,21 @@ class QwenBackend:
             responses.put({"error": "Qwen worker exited; see qwen_tts.log"})
             stream.close()
 
-    def _receive(self):
+    def _receive(self, sequence=None):
         deadline = time.monotonic() + config.QWEN_TIMEOUT_SEC
+        cancelling = False
         while True:
             try:
                 request_control.check()
             except request_control.RequestCancelled:
-                self.close()
-                raise
+                if sequence is None or not self._can_cancel:
+                    self.close()
+                    raise
+                if not cancelling:
+                    self._process.stdin.write(json.dumps({"cancel": sequence}) + "\n")
+                    self._process.stdin.flush()
+                    deadline = min(deadline, time.monotonic() + 3)
+                    cancelling = True
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 self.close()
@@ -75,7 +86,9 @@ class QwenBackend:
         threading.Thread(target=self._read_output,
             args=(self._process.stdout, self._responses), daemon=True).start()
         try:
-            if not self._receive().get("ready"):
+            hello = self._receive()
+            self._can_cancel = hello.get("cancel", False)
+            if not hello.get("ready"):
                 raise RuntimeError("Qwen worker did not initialize")
         except Exception:
             self.close()
@@ -88,12 +101,27 @@ class QwenBackend:
     def synthesize(self, text, style="normal"):
         with self._lock:
             request_control.check()
+            speaker = config.QWEN_SPEAKER
+            cache_key = (speaker, style, text) if is_fixed_reaction(text, style) else None
+            if cache_key and cache_key in self._cache:
+                self._cache.move_to_end(cache_key)
+                print("[tts cache] hit")
+                return self._cache[cache_key]
             self._start()
+            self._sequence += 1
             try:
                 self._process.stdin.write(json.dumps({"text": text, "style": style,
-                    "speaker": config.QWEN_SPEAKER, "language": speech_language(text)}, ensure_ascii=False) + "\n")
+                    **({"id": self._sequence} if self._can_cancel else {}),
+                    "speaker": speaker, "language": speech_language(text)}, ensure_ascii=False) + "\n")
                 self._process.stdin.flush()
-                return base64.b64decode(self._receive()["pcm"], validate=True)
+                pcm = base64.b64decode(self._receive(self._sequence)["pcm"], validate=True)
+                if cache_key and 19200 <= len(pcm) <= 192000 * 5:
+                    self._cache[cache_key] = pcm
+                    if len(self._cache) > 24:
+                        self._cache.popitem(last=False)
+                return pcm
+            except request_control.RequestCancelled:
+                raise
             except Exception:
                 self.close()
                 raise

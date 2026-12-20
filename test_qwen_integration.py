@@ -136,6 +136,21 @@ class BackendTests(unittest.TestCase):
         proc.kill.assert_called_once()
         self.assertIsNone(self.backend._process)
 
+    def test_reactions_are_cached_per_voice_and_free_text_is_not(self):
+        proc = Mock()
+        proc.poll.return_value = None
+        self.backend._process = proc
+        self.backend._responses = queue.Queue()
+        first, second = b'first' * 4000, b'second' * 4000
+        for pcm in (first, second, b'third', b'fourth'):
+            self.backend._responses.put({'pcm': base64.b64encode(pcm).decode()})
+        self.assertEqual(self.backend.synthesize('Ха-ха-ха!', 'amused'), first)
+        self.assertEqual(self.backend.synthesize('Ха-ха-ха!', 'amused'), first)
+        self.module.config.QWEN_SPEAKER = 'Vivian'
+        self.assertEqual(self.backend.synthesize('Ха-ха-ха!', 'amused'), second)
+        self.assertEqual(self.backend.synthesize('Привет'), b'third')
+        self.assertEqual(self.backend.synthesize('Привет'), b'fourth')
+
     def test_cancelled_request_kills_synthesis_worker(self):
         import request_control
         request = request_control.Request()

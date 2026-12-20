@@ -92,7 +92,7 @@ def commit_compression(key: str, old: list, summary: str) -> bool:
     e = _entry(key)
     if not old or not summary or e["recent"][:len(old)] != old:
         return False
-    e["summary"] = (e["summary"] + " " + summary).strip()
+    e["summary"] = summary.strip()[:1000]
     del e["recent"][:len(old)]
     return True
 

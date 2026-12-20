@@ -62,6 +62,10 @@ OLLAMA_TIMEOUT_SEC = float(os.getenv("OLLAMA_TIMEOUT_SEC", "45"))
 # --- STT (faster-whisper) ---
 WHISPER_MODEL_SIZE = os.getenv("WHISPER_MODEL_SIZE", "small")
 WHISPER_CPU_THREADS = int(os.getenv("WHISPER_CPU_THREADS", "8"))
+WHISPER_DEVICE = os.getenv("WHISPER_DEVICE", "auto").lower()
+WHISPER_CUDA_LIB = _path(os.getenv("WHISPER_CUDA_LIB", "qwen_tts_trial/env/Lib/site-packages/torch/lib"))
+WHISPER_BEAM_SIZE = max(1, int(os.getenv("WHISPER_BEAM_SIZE", "5")))
+WHISPER_HOTWORDS = os.getenv("WHISPER_HOTWORDS", "Ари, шёпотом, спой")
 
 # --- TTS ---
 TTS_ENGINE = os.getenv("TTS_ENGINE", "qwen").lower()
