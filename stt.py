@@ -14,7 +14,7 @@ _lock = threading.Lock()
 _model = None
 _gpu = False
 _wake = None
-_wake_enabled = os.getenv("WAKE_PREFILTER", "0") == "1" and config.REQUIRE_WAKE_WORD
+_wake_enabled = os.getenv("WAKE_PREFILTER", "0") == "1"
 
 
 def _load(gpu):
@@ -48,16 +48,18 @@ _HALLUCINATION_RE = re.compile(
 _REPEATED_WORD_RE = re.compile(r"\b(\w+)\b(?:\s+\1\b){2,}", re.IGNORECASE)
 
 
-def transcribe_pcm16(pcm_bytes: bytes, *, warmup=False) -> str:
+def transcribe_pcm16(pcm_bytes: bytes, *, warmup=False, require_wake_word: bool | None = None) -> str:
     """
     Принимает сырой PCM: mono, 16 kHz, 16-bit signed — ровно то,
     что накапливает VoiceSink. Никаких временных файлов.
     """
     if not pcm_bytes:
         return ""
+    if require_wake_word is None:
+        require_wake_word = config.REQUIRE_WAKE_WORD
     global _wake, _wake_enabled
     with _lock:
-        if _wake_enabled and not warmup and config.WAKE_WORD_RE:
+        if _wake_enabled and require_wake_word and not warmup and config.WAKE_WORD_RE:
             try:
                 if _wake is None:
                     from wake_detector import WakeDetector

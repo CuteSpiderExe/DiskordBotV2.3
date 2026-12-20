@@ -13,6 +13,7 @@ from discord.voice import VoiceClient
 import numpy as np
 
 import bot as ari
+import stt
 
 
 def offline_client(loop, guild):
@@ -29,14 +30,14 @@ def offline_client(loop, guild):
     return vc
 
 
-def send_pcm(vc, pcm, *, realtime=False):
+def send_pcm(vc, pcm, *, realtime=False, ssrc=20):
     """Кодируем PCM в Opus и передаём кадры прямо в роутер принимающей стороны."""
     encoder = discord.opus.Encoder()
     router = vc._reader.packet_router
     start = time.monotonic()
     for n, i in enumerate(range(0, len(pcm), 3840)):
         frame = pcm[i:i + 3840].ljust(3840, b'\0')
-        router.feed_rtp(SimpleNamespace(ssrc=20, sequence=n, timestamp=n * 960,
+        router.feed_rtp(SimpleNamespace(ssrc=ssrc, sequence=n, timestamp=n * 960,
                                         decrypted_data=encoder.encode(frame, 960)))
         if realtime:
             time.sleep(max(0, start + (n + 1) * .02 - time.monotonic()))
@@ -52,6 +53,7 @@ async def wait_until(predicate, timeout=2):
 class DuplexTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.loop = asyncio.get_running_loop()
+        self.command_bot = ari.bot
         self.guild = SimpleNamespace(id=1, voice_client=None, get_member=lambda uid: None)
         self.vc = offline_client(self.loop, self.guild)
         self.channel = SimpleNamespace(connect=AsyncMock(return_value=self.vc))
@@ -81,6 +83,137 @@ class DuplexTests(unittest.IsolatedAsyncioTestCase):
         await ari._end_voice_session(self.guild.id)
         if self.vc.is_recording():
             await asyncio.to_thread(self.vc.stop_recording)
+
+    def context(self, uid):
+        return SimpleNamespace(guild=self.guild, author=SimpleNamespace(id=uid), send=AsyncMock())
+
+    async def test_live_commands_through_discord_chat_parser(self):
+        await ari._join_channel(self.guild, self.channel, announce=False)
+        msg = SimpleNamespace(guild=self.guild, author=SimpleNamespace(id=2, bot=False),
+                              mentions=[], _state=self.command_bot._connection)
+        with (patch.object(ari, 'bot', self.command_bot),
+              patch.object(msg._state, 'user', SimpleNamespace(id=99)),
+              patch.object(self.command_bot, 'dispatch'),
+              patch.object(ari.commands.Context, 'send', new_callable=AsyncMock) as send):
+            for command, expected in [('ari!live', 'Live'), ('ari!mode', '<@2>'),
+                                      ('ari!normal', 'Normal'), ('ari!mode', 'Normal')]:
+                msg.content = command
+                await ari.on_message(msg)
+                send.assert_awaited_once()
+                self.assertIn(expected, send.call_args.args[0])
+                send.reset_mock()
+        self.llm.ask.assert_not_called()
+
+    async def test_only_live_owner_can_interrupt_without_name(self):
+        self.vc.channel.voice_states[3] = None
+        self.vc._add_ssrc(3, 30)
+        await ari._join_channel(self.guild, self.channel, announce=False)
+        await ari.live_cmd.callback(self.context(2))
+        self.stt.transcribe_pcm16.return_value = 'Сколько будет два плюс два?'
+        await ari.speakers[1].say('Предыдущий ответ.')
+        await wait_until(self.vc.is_playing)
+        source, reader = self.vc.source, self.vc._reader
+
+        await asyncio.to_thread(send_pcm, self.vc, self.phrase, ssrc=30)
+        await wait_until(lambda: self.stt.transcribe_pcm16.called and not ari.utterance_locks[1].locked())
+        self.assertTrue(self.stt.transcribe_pcm16.call_args.kwargs['require_wake_word'])
+        self.llm.stream_sentences.assert_not_called()
+        self.assertIs(self.vc.source, source)
+
+        await asyncio.to_thread(send_pcm, self.vc, self.phrase, ssrc=20)
+        await wait_until(lambda: self.vc.is_playing() and self.vc.source is not source)
+        self.assertFalse(self.stt.transcribe_pcm16.call_args.kwargs['require_wake_word'])
+        self.llm.stream_sentences.assert_called_once_with('2', 'Сколько будет два плюс два?', '', '')
+        self.assertIs(self.vc._reader, reader)
+
+        self.stt.transcribe_pcm16.return_value = 'Ари, как дела?'
+        await ari.handle_utterance(1, 3, b'with name')
+        self.llm.stream_sentences.assert_called_with('3', 'Ари, как дела?', '', '')
+        await ari.normal_cmd.callback(self.context(2))
+        self.stt.transcribe_pcm16.return_value = 'Как дела?'
+        await ari.handle_utterance(1, 2, b'no name')
+        self.assertEqual(self.llm.stream_sentences.call_count, 2)
+
+    async def test_live_controls_are_local_to_the_current_voice_channel(self):
+        owner, other = self.context(2), self.context(3)
+        dm = self.context(2)
+        dm.guild = None
+        await ari.live_cmd.callback(dm)
+        await ari.live_cmd.callback(owner)
+        self.channel.connect.assert_not_awaited()
+        self.assertNotIn(1, ari.voice_modes)
+        await ari._join_channel(self.guild, self.channel, announce=False)
+        await ari.live_cmd.callback(other)
+        self.assertNotIn(1, ari.voice_modes)
+        await ari.live_cmd.callback(owner)
+        self.vc.channel.voice_states[3] = None
+        await ari.live_cmd.callback(other)
+        await ari.normal_cmd.callback(other)
+        await ari.mode_cmd.callback(other)
+        self.assertIn('<@2>', other.send.call_args.args[0])
+        self.assertFalse(other.send.call_args.kwargs['allowed_mentions'].users)
+        self.assertEqual(ari.voice_modes[1], 2)
+        self.assertTrue(ari._requires_name(42, 2))
+
+    async def test_explicit_modes_override_open_default_until_disconnect(self):
+        self.vc.channel.voice_states[3] = None
+        await ari._join_channel(self.guild, self.channel, announce=False)
+        with patch.object(ari.config, 'REQUIRE_WAKE_WORD', False):
+            self.assertFalse(ari._requires_name(1, 3))
+            await ari.live_cmd.callback(self.context(2))
+            self.assertTrue(ari._requires_name(1, 3))
+            self.assertFalse(ari._requires_name(1, 2))
+            await ari.normal_cmd.callback(self.context(2))
+            self.assertTrue(ari._requires_name(1, 2))
+            self.assertTrue(ari._requires_name(1, 3))
+            await ari.live_cmd.callback(self.context(2))
+            await ari._end_voice_session(1)
+            self.assertNotIn(1, ari.voice_modes)
+            self.assertFalse(ari._requires_name(1, 2))
+
+    async def test_live_resets_on_move_or_leave_but_not_mute_or_unrelated_exit(self):
+        await ari._join_channel(self.guild, self.channel, announce=False)
+        here = SimpleNamespace(channel=self.vc.channel)
+        gone = SimpleNamespace(channel=None)
+        moved = SimpleNamespace(channel=SimpleNamespace(id=12))
+        owner = SimpleNamespace(guild=self.guild, id=2)
+        await ari.live_cmd.callback(self.context(2))
+        await ari.on_voice_state_update(owner, here, here)
+        await ari.on_voice_state_update(SimpleNamespace(guild=self.guild, id=3), here, gone)
+        self.assertEqual(ari.voice_modes[1], 2)
+        for uid, after in ((2, gone), (2, moved), (99, moved)):
+            await ari.live_cmd.callback(self.context(2))
+            await ari.on_voice_state_update(SimpleNamespace(guild=self.guild, id=uid), here, after)
+            self.assertIsNone(ari.voice_modes[1])
+        await ari.live_cmd.callback(self.context(2))
+        self.vc.channel.voice_states.pop(2)
+        self.assertTrue(ari._requires_name(1, 2))
+
+    async def test_mode_change_does_not_admit_older_or_inflight_speech(self):
+        await ari._join_channel(self.guild, self.channel, announce=False)
+        self.stt.transcribe_pcm16.return_value = 'Привет'
+        lock = ari.utterance_locks.setdefault(1, asyncio.Lock())
+        async with lock:
+            await ari.handle_utterance(1, 2, b'before live')
+        await ari.live_cmd.callback(self.context(2))
+        await ari.handle_utterance(1, 2, *ari.pending_utterances.pop(1)[2])
+        self.llm.stream_sentences.assert_not_called()
+
+        def transcribe(pcm, **kwargs):
+            asyncio.run_coroutine_threadsafe(ari.normal_cmd.callback(self.context(2)), self.loop).result(1)
+            return 'Привет'
+        self.stt.transcribe_pcm16.side_effect = transcribe
+        await ari.handle_utterance(1, 2, b'during live')
+        self.llm.stream_sentences.assert_not_called()
+
+    def test_prefilter_can_be_bypassed_for_one_person_without_disabling_it(self):
+        detector = Mock()
+        detector.candidate.return_value = False
+        with patch.multiple(stt, _wake_enabled=True, _wake=detector, _model=object(),
+                            _decode=Mock(return_value='Привет')):
+            self.assertEqual(stt.transcribe_pcm16(b'aa', require_wake_word=False), 'Привет')
+            self.assertEqual(stt.transcribe_pcm16(b'bb', require_wake_word=True), '')
+        detector.candidate.assert_called_once_with(b'bb', ari.config.WAKE_WORD_RE)
 
     async def test_conversation_and_interruption_keep_same_reader(self):
         self.stt.transcribe_pcm16.side_effect = ['Разговор в канале', 'Ари, как дела?']
@@ -140,7 +273,7 @@ class DuplexTests(unittest.IsolatedAsyncioTestCase):
         self.llm.generate_greeting.side_effect = greeting
         await ari._join_channel(self.guild, self.channel)
         await wait_until(self.vc.is_playing)
-        self.stt.transcribe_pcm16.assert_called_once_with(b'first')
+        self.stt.transcribe_pcm16.assert_called_once_with(b'first', require_wake_word=True)
         self.tts.assert_called_once_with('Новый ответ.')
         self.assertNotIn(1, ari.pending_utterances)
 

@@ -267,7 +267,7 @@ class VoiceSinkTests(unittest.IsolatedAsyncioTestCase):
         def generate(singing=False, language='Russian'):
             self.assertEqual(language, 'Japanese')
             activity[1] = 100
-            pending[1] = {2: b'speech'}
+            pending[1] = {2: (b'speech', True)}
             sessions[1] = False
             return 'obsolete idle'
         scope = dict(discord=SimpleNamespace(Guild=object),
@@ -286,7 +286,7 @@ class VoiceSinkTests(unittest.IsolatedAsyncioTestCase):
             is_connected=lambda: True, channel=SimpleNamespace(voice_states={2: None})))
         await scope['idle_watcher'](guild)
         speaker.say.assert_not_awaited()
-        handler.assert_awaited_once_with(1, 2, b'speech')
+        handler.assert_awaited_once_with(1, 2, b'speech', True)
 
 
 if __name__ == '__main__':

@@ -47,6 +47,9 @@ bot = commands.Bot(command_prefix="ari!", intents=intents)
 speakers: dict[int, Speaker] = {}
 # guild_id -> задача приёма в текущем подключении, создаётся только по ari!join
 voice_sessions: dict[int, asyncio.Task] = {}
+# На время подключения: ID собеседника в live, None для normal.
+# До первой команды действует REQUIRE_WAKE_WORD из .env.
+voice_modes: dict[int, int | None] = {}
 # guild_id -> лок, чтобы две фразы подряд не обрабатывались параллельно (гонка в memory/LLM-стриме)
 utterance_locks: dict[int, asyncio.Lock] = {}
 # guild_id -> когда последний раз кто-то (пользователь или бот) говорил
@@ -155,11 +158,30 @@ async def on_message(message: discord.Message):
 # ---------- Голосовой пайплайн ----------
 
 
-# guild_id -> {uid: pcm} — по одной отложенной (самой свежей) фразе на
+# guild_id -> {uid: (pcm, требовалось ли имя)} — по одной отложенной фразе на
 # каждого, кто говорил, пока бот был занят предыдущей. Так при разговоре
 # нескольких людей никто не теряется совсем, но и очередь не растёт
 # бесконечно — на человека хранится не более одной, самой свежей фразы.
-pending_utterances: dict[int, dict[int, bytes]] = {}
+pending_utterances: dict[int, dict[int, tuple[bytes, bool]]] = {}
+
+
+def _live_owner(guild_id: int) -> int | None:
+    owner = voice_modes.get(guild_id)
+    if owner is not None:
+        # Состояния голосового канала доступны и без кэша участников.
+        # Если событие выхода пропущено, старый live не должен занимать канал.
+        speaker = speakers.get(guild_id)
+        channel = speaker.vc.channel if speaker else None
+        if channel is None or owner not in channel.voice_states:
+            voice_modes[guild_id] = None
+            return None
+    return owner
+
+
+def _requires_name(guild_id: int, uid: int) -> bool:
+    if guild_id not in voice_modes:
+        return config.REQUIRE_WAKE_WORD
+    return _live_owner(guild_id) != uid
 
 
 def _is_singing_request(text: str) -> bool:
@@ -171,18 +193,21 @@ def _is_singing_request(text: str) -> bool:
         r"[^.!?]{0,60}\b(?:спеть|напеть|петь|песенку|песню)\b", text, re.I))
 
 
-async def _process_utterance(guild_id: int, uid: int, pcm16k: bytes):
+async def _process_utterance(guild_id: int, uid: int, pcm16k: bytes, needs_name: bool = False):
     speaker = speakers.get(guild_id)
     if speaker is None:
         return
     t0 = time.monotonic()
-    text = await asyncio.to_thread(stt.transcribe_pcm16, pcm16k)
+    # Учитываем и очередь, и смену режима за время распознавания.
+    # Нельзя принять чужую фразу, сказанную до включения live.
+    needs_name = needs_name or _requires_name(guild_id, uid)
+    text = await asyncio.to_thread(stt.transcribe_pcm16, pcm16k, require_wake_word=needs_name)
     t1 = time.monotonic()
     if not text or len(text) < 2 or speakers.get(guild_id) is not speaker:
         return
     print(f"[{time.strftime('%H:%M:%S')}] [user {uid}] {text}  (STT: {t1 - t0:.1f}с)")
 
-    if config.REQUIRE_WAKE_WORD and (
+    if (needs_name or _requires_name(guild_id, uid)) and (
         config.WAKE_WORD_RE is None or not config.WAKE_WORD_RE.search(text)
     ):
         print(f"[voice] Игнорирую (без обращения по имени): {text}")
@@ -247,12 +272,13 @@ async def _process_utterance(guild_id: int, uid: int, pcm16k: bytes):
     llm.schedule_compression(str(uid))
 
 
-async def handle_utterance(guild_id: int, uid: int, pcm16k: bytes):
+async def handle_utterance(guild_id: int, uid: int, pcm16k: bytes, needs_name: bool = False):
     speaker = speakers.get(guild_id)
     if speaker is None:
         return
     _touch_activity(guild_id)
     last_human_activity[guild_id] = time.monotonic()
+    needs_name = needs_name or _requires_name(guild_id, uid)
 
     # Сериализация: пока не обработана предыдущая фраза (STT+LLM-стрим),
     # следующую не начинаем — иначе конкурентные stream_sentences() гонятся
@@ -262,22 +288,22 @@ async def handle_utterance(guild_id: int, uid: int, pcm16k: bytes):
     # только освободится очередь (см. pending_utterances ниже).
     lock = utterance_locks.setdefault(guild_id, asyncio.Lock())
     if lock.locked():
-        pending_utterances.setdefault(guild_id, {})[uid] = pcm16k
+        pending_utterances.setdefault(guild_id, {})[uid] = (pcm16k, needs_name)
         return
 
     async with lock:
-        await _process_utterance_safe(guild_id, uid, pcm16k)
+        await _process_utterance_safe(guild_id, uid, pcm16k, needs_name)
         _touch_activity(guild_id)
         while True:
             pending = pending_utterances.pop(guild_id, None)
             if not pending:
                 break
-            for nxt_uid, nxt_pcm in pending.items():
-                await _process_utterance_safe(guild_id, nxt_uid, nxt_pcm)
+            for nxt_uid, (nxt_pcm, required) in pending.items():
+                await _process_utterance_safe(guild_id, nxt_uid, nxt_pcm, required)
                 _touch_activity(guild_id)
 
 
-async def _process_utterance_safe(guild_id: int, uid: int, pcm16k: bytes):
+async def _process_utterance_safe(guild_id: int, uid: int, pcm16k: bytes, needs_name: bool):
     """Обёртка с таймаутом: если STT или Ollama зависнут (сеть, нехватка
     VRAM и т.п.) без исключения, лок на гильдию иначе не освободится никогда
     и бот молча перестанет отвечать до перезапуска."""
@@ -286,7 +312,7 @@ async def _process_utterance_safe(guild_id: int, uid: int, pcm16k: bytes):
     token = request_control.current.set(request)
     try:
         await asyncio.wait_for(
-            _process_utterance(guild_id, uid, pcm16k), timeout=config.OLLAMA_TIMEOUT_SEC + 15
+            _process_utterance(guild_id, uid, pcm16k, needs_name), timeout=config.OLLAMA_TIMEOUT_SEC + 15
         )
     except asyncio.TimeoutError:
         request.cancel()
@@ -349,8 +375,8 @@ async def idle_watcher(guild: discord.Guild):
         # Фраза, пришедшая под локом генерации idle, сама уже вернулась
         # из handle_utterance. После освобождения лока обязательно запускаем её.
         pending = pending_utterances.pop(guild_id, {})
-        for uid, pcm in pending.items():
-            await handle_utterance(guild_id, uid, pcm)
+        for uid, (pcm, required) in pending.items():
+            await handle_utterance(guild_id, uid, pcm, required)
         _touch_activity(guild_id)
 
 
@@ -400,6 +426,7 @@ async def _receive_voice(guild: discord.Guild, speaker: Speaker, ready: asyncio.
 
 
 async def _end_voice_session(guild_id: int):
+    voice_modes.pop(guild_id, None)
     pending_utterances.pop(guild_id, None)
     speaker = speakers.pop(guild_id, None)
     tasks = (voice_sessions.pop(guild_id, None), idle_tasks.pop(guild_id, None))
@@ -469,8 +496,8 @@ async def _join_channel(
             except Exception as e:
                 print(f"[voice] Не удалось сгенерировать реплику при входе: {e}")
             if speakers.get(guild.id) is speaker:
-                for uid, pcm in pending_utterances.pop(guild.id, {}).items():
-                    await handle_utterance(guild.id, uid, pcm)
+                for uid, (pcm, required) in pending_utterances.pop(guild.id, {}).items():
+                    await handle_utterance(guild.id, uid, pcm, required)
     finally:
         _joining_guilds.discard(guild.id)
 
@@ -479,10 +506,17 @@ async def _join_channel(
 async def on_voice_state_update(
     member: discord.Member, before: discord.VoiceState, after: discord.VoiceState
 ):
-    if member.id != bot.user.id or before.channel is None or after.channel is not None:
+    if before.channel is None or before.channel == after.channel:
         return
-    await _end_voice_session(member.guild.id)
-    print("[voice] Отключена от канала. Для входа используй ari!join.")
+    guild_id = member.guild.id
+    if member.id == bot.user.id and after.channel is None:
+        await _end_voice_session(guild_id)
+        print("[voice] Отключена от канала. Для входа используй ari!join.")
+        return
+    owner = voice_modes.get(guild_id)
+    if owner is not None and member.id in (owner, bot.user.id):
+        voice_modes[guild_id] = None
+        print(f"[voice] Live завершён при смене канала, guild={guild_id}")
 
 
 # ---------- Команды ----------
@@ -513,6 +547,59 @@ async def leave_cmd(ctx: commands.Context):
             print(f"[voice] Не удалось остановить запись перед выходом: {e!r}")
     await vc.disconnect()
     await ctx.send("Отключился.")
+
+
+async def _voice_mode_command(ctx: commands.Context, action: str):
+    if ctx.guild is None:
+        await ctx.send("Эта команда работает в чате сервера.")
+        return
+    guild_id = ctx.guild.id
+    speaker = speakers.get(guild_id)
+    if speaker is None or not speaker.vc.is_connected() or speaker.vc.channel is None:
+        await ctx.send("Сначала позови меня в голосовой канал командой `ari!join`.")
+        return
+    uid = ctx.author.id
+    if uid not in speaker.vc.channel.voice_states:
+        await ctx.send("Зайди в тот же голосовой канал, где я сейчас.")
+        return
+
+    owner = _live_owner(guild_id)
+    if action == "mode":
+        if owner is not None:
+            message = f"**Live**. Без имени отвечаю только <@{owner}>. Остальные могут позвать меня по имени."
+        elif _requires_name(guild_id, uid):
+            message = "**Normal**. Все обращаются ко мне по имени."
+        else:
+            message = "Сейчас все могут говорить без имени. Чтобы включить обращение по имени, введи `ari!normal`."
+    elif owner is not None and owner != uid:
+        message = (f"Сейчас в **Live** общаюсь с <@{owner}>. Ты можешь позвать меня по имени. "
+                   "Завершить Live может тот, кто его включил.")
+    elif action == "live":
+        voice_modes[guild_id] = uid
+        message = ("**Live** включён. Теперь ты можешь говорить со мной без имени. "
+                   "Остальным нужно позвать меня по имени. Для выхода введи `ari!normal`.")
+    else:
+        voice_modes[guild_id] = None
+        message = "**Normal** включён. Теперь все обращаются ко мне по имени."
+    await ctx.send(message, allowed_mentions=discord.AllowedMentions.none())
+
+
+@bot.command(name="live")
+async def live_cmd(ctx: commands.Context):
+    """Разговаривать с Ари без имени в текущем голосовом канале."""
+    await _voice_mode_command(ctx, "live")
+
+
+@bot.command(name="normal")
+async def normal_cmd(ctx: commands.Context):
+    """Вернуть обращение по имени для всех участников."""
+    await _voice_mode_command(ctx, "normal")
+
+
+@bot.command(name="mode")
+async def mode_cmd(ctx: commands.Context):
+    """Показать, кому Ари отвечает без имени."""
+    await _voice_mode_command(ctx, "mode")
 
 
 @bot.command(name="sing", aliases=["пой"])
@@ -556,8 +643,8 @@ async def sing_cmd(ctx: commands.Context):
         await ctx.send("Не удалось подготовить песенку. Подробности в логе.")
     finally:
         pending = pending_utterances.pop(guild_id, {})
-        for uid, pcm in pending.items():
-            await handle_utterance(guild_id, uid, pcm)
+        for uid, (pcm, required) in pending.items():
+            await handle_utterance(guild_id, uid, pcm, required)
 
 
 @bot.command(name="language", aliases=["lang", "язык"])
