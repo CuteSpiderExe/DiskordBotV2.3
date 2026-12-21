@@ -15,11 +15,11 @@ import time
 def _stream_audio(model, params, send=None):
     """Give Qwen the entire text once and release PCM as it becomes available."""
     from audio_pcm import Stereo48kStream
+    from qwen_stream import stream_custom_voice
 
     audio = Stereo48kStream()
     steps = 0
-    for mono, rate, timing in model.generate_custom_voice_streaming(
-            **params, non_streaming_mode=True, chunk_size=12):
+    for mono, rate, timing in stream_custom_voice(model, **params):
         steps = timing["total_steps_so_far"]
         pcm = audio.push(mono, rate)
         if pcm and send is not None:
@@ -172,7 +172,7 @@ def main():
             requests.put(None)
 
         # Faster 0.5.4 calls this once per codec step, outside CUDA capture.
-        can_cancel = args.runtime == "faster" and hasattr(model.predictor_graph, "run")
+        can_cancel = args.runtime == "faster" and hasattr(getattr(model, "predictor_graph", None), "run")
         if can_cancel:
             predict = model.predictor_graph.run
 

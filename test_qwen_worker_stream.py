@@ -1,13 +1,15 @@
 """CPU-only checks for the worker protocol. All model calls are mocked."""
 
 import base64
+import sys
 from types import SimpleNamespace
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import numpy as np
 
 from audio_pcm import Stereo48kStream, stereo48k
+from qwen_stream import decode_chunks
 from qwen_worker import respond, warmup_model
 from voice_style import delivery_instruction
 
@@ -31,6 +33,89 @@ class AudioStreamTests(unittest.TestCase):
         self.assertEqual(stream.push(mono, 24000), b"")
         self.assertEqual(stream.finish(), stereo48k(mono, 24000))
         self.assertEqual(stream.finish(), b"")
+
+
+class DecoderTests(unittest.TestCase):
+    def setUp(self):
+        self.windows = []
+
+        def decode(batch):
+            codes = batch["audio_codes"][0]
+            self.windows.append(codes)
+            return [np.repeat(codes[:, 0], 1920).astype(np.float32)], 24000
+
+        self.tokenizer = SimpleNamespace(get_decode_upsample_rate=lambda: 1920,
+                                         get_output_sample_rate=lambda: 24000, decode=decode)
+        self.codes = np.repeat(np.arange(127)[:, None], 16, axis=1)
+        # The bot's test environment doesn't need PyTorch or a GPU.
+        torch = SimpleNamespace(cat=lambda items, dim: np.concatenate(items, axis=dim))
+        modules = patch.dict(sys.modules, torch=torch)
+        modules.start()
+        self.addCleanup(modules.stop)
+
+    def test_bounded_history_first_block_and_short_final_block(self):
+        chunks = ((self.codes[i:i + 12], {"offset": i}) for i in range(0, len(self.codes), 12))
+        stream = decode_chunks(self.tokenizer, chunks)
+        first = next(stream)
+        self.assertEqual(len(first[0]), 12 * 1920)
+        self.assertEqual(len(self.windows), 1)
+        blocks = [first, *stream]
+        for window, (_, rate, timing) in zip(self.windows, blocks):
+            offset = timing["offset"]
+            np.testing.assert_array_equal(window, self.codes[max(0, offset - 96):offset + 12])
+            self.assertEqual(rate, 24000)
+        np.testing.assert_array_equal(np.concatenate([pcm for pcm, _, _ in blocks]),
+                                      np.repeat(self.codes[:, 0], 1920))
+        list(decode_chunks(self.tokenizer, [(self.codes[:1], {})]))
+        self.assertEqual(len(self.windows[-1]), 1)
+
+    def test_bad_decode_never_changes_playback_duration_silently(self):
+        self.tokenizer.decode = lambda batch: ([np.zeros(1919)], 24000)
+        with self.assertRaisesRegex(ValueError, "sample count"):
+            list(decode_chunks(self.tokenizer, [(self.codes[:1], {})]))
+        with self.assertRaisesRegex(ValueError, "shape"):
+            list(decode_chunks(self.tokenizer, [(self.codes[:, :15], {})]))
+
+    def test_pinned_adapter_validates_preserves_parameters_and_never_retries_after_audio(self):
+        core = SimpleNamespace(tts_model_type="custom_voice", tts_model_size="1b7",
+                               speech_tokenizer=self.tokenizer)
+
+        class Faster:
+            _prepare_generation_custom = Mock(return_value=(core, *range(6)))
+
+        model = Faster()
+        model.model = Mock(model=core)
+        model.predictor_graph, model.talker_graph = object(), object()
+        model.generate_custom_voice_streaming = Mock(return_value=[])
+        package = SimpleNamespace(__version__="0.5.4", FasterQwen3TTS=Faster)
+
+        def generate(**kwargs):
+            yield self.codes[:12], {"total_steps_so_far": 12}
+            raise InterruptedError()
+
+        streaming = SimpleNamespace(fast_generate_streaming=Mock(side_effect=generate))
+        request = dict(text="今日はとてもいい天気ですね。一緒に散歩に行きませんか？",
+                       language="Japanese", speaker="Ono_Anna", style="whisper", stream=True)
+        args = SimpleNamespace(runtime="faster", max_tokens=768)
+        out = []
+        with patch.dict(sys.modules, {"faster_qwen3_tts": package, "faster_qwen3_tts.streaming": streaming}):
+            respond(model, request, args, True, out.append)
+            self.assertTrue(out[0]["partial"])
+            self.assertEqual(out[1:], [{"cancelled": True}])
+            model.model._validate_languages.assert_called_once_with(["Japanese"])
+            model.model._validate_speakers.assert_called_once_with(["Ono_Anna"])
+            model._prepare_generation_custom.assert_called_once_with(
+                text=request["text"], language="Japanese", speaker="Ono_Anna",
+                instruct=delivery_instruction("whisper", "Japanese"), non_streaming_mode=True)
+            streaming.fast_generate_streaming.assert_called_once_with(
+                talker=0, config=1, talker_input_embeds=2, attention_mask=3,
+                trailing_text_hiddens=4, tts_pad_embed=5, predictor_graph=model.predictor_graph,
+                talker_graph=model.talker_graph, chunk_size=12, temperature=.8, top_p=.9, max_new_tokens=768)
+            model.generate_custom_voice_streaming.assert_not_called()
+            package.__version__ = "0.5.5"
+            respond(model, request, args, True, out.append)
+            model.generate_custom_voice_streaming.assert_called_once()
+            streaming.fast_generate_streaming.assert_called_once()
 
 
 class WorkerStreamTests(unittest.TestCase):
