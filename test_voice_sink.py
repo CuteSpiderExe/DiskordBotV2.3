@@ -330,7 +330,7 @@ class VoiceSinkTests(unittest.IsolatedAsyncioTestCase):
                      config=SimpleNamespace(TTS_ENGINE='qwen'), asyncio=asyncio,
                      time=SimpleNamespace(monotonic=lambda: 10), utterance_locks={},
                      last_activity=activity, last_human_activity={}, last_idle_song={}, conversation_languages={},
-                     pending_utterances={}, handle_utterance=AsyncMock(),
+                     pending_utterances={}, banter_sessions={}, handle_utterance=AsyncMock(),
                      _touch_activity=lambda gid: activity.update({gid: 10}),
                      llm=SimpleNamespace(get_reply_language=lambda key: 'Japanese',
                          generate_idle_chatter=lambda singing, language: '[singing] ' + language))

@@ -4,7 +4,7 @@ import asyncio
 import random
 import threading
 import time
-from typing import NamedTuple
+from typing import Callable, NamedTuple
 
 import discord
 import numpy as np
@@ -19,6 +19,12 @@ class _Backchannel(NamedTuple):
     text: str
     pcm: bytes
     expires: float
+
+
+class _Interjection(NamedTuple):
+    text: str
+    request: request_control.Request
+    still_quiet: Callable[[], bool]
 
 
 class _RawPCM(discord.AudioSource):
@@ -142,6 +148,20 @@ class Speaker:
             self.cancel_backchannel()
             await self.queue.put(sentence)
 
+    def interject(self, text, still_quiet):
+        """У спонтанной шутки нет очереди за обычными ответами."""
+        if self._closed or self.busy or self.vc.is_playing() or not still_quiet():
+            return None
+        request = request_control.Request()
+        self.queue.put_nowait(_Interjection(text, request, still_quiet))
+        return request
+
+    def withdraw(self, request):
+        """Снять только эту шутку, не затрагивая адресный ответ."""
+        request.cancel()
+        if self._playback and self._playback[0]._request is request:
+            self._playback[0].cancel(fade=True)
+
     def acknowledge(self, language: str):
         """Занять только свободный плеер. В паузе используем готовый звук из ОЗУ."""
         now = time.monotonic()
@@ -210,12 +230,12 @@ class Speaker:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
 
-    async def _synthesize(self, sentence: str, epoch=None) -> _RawPCM | None:
+    async def _synthesize(self, sentence: str, epoch=None, request=None) -> _RawPCM | None:
         if epoch is not None and epoch != self._epoch:
             self.queue.task_done()
             return None
         listening.prioritize_answer()
-        request = request_control.Request()
+        request = request or request_control.Request()
         source = _RawPCM(request=request)
         ready = asyncio.Event()
         self._tts_requests[request] = self.loop.create_task(
@@ -267,6 +287,7 @@ class Speaker:
         while not self._closed:
             epoch = self._epoch
             cue = None
+            aside = None
             try:
                 if self._prefetch_task is not None:
                     # Уже начали синтезировать эту фразу заранее, пока играла
@@ -290,6 +311,13 @@ class Speaker:
                             continue
                         sentence, source = cue.text, _RawPCM(cue.pcm)
                         print(f"[live reaction] {sentence}")
+                    elif isinstance(sentence, _Interjection):
+                        aside = sentence
+                        if aside.request.cancelled.is_set() or not aside.still_quiet() or not self.queue.empty():
+                            self.queue.task_done()
+                            continue
+                        sentence = aside.text
+                        source = await self._synthesize(sentence, request=aside.request)
                     else:
                         source = await self._synthesize(sentence)
             except request_control.RequestCancelled:
@@ -310,6 +338,11 @@ class Speaker:
                     continue
                 if source is None:
                     print(f"[voice empty] {sentence}")
+                    continue
+                if aside and (aside.request.cancelled.is_set() or not aside.still_quiet()
+                              or not self.queue.empty()):
+                    source.cancel()
+                    print("[banter] Пауза закончилась, пропускаю реплику.")
                     continue
                 if not self.vc.is_connected():
                     source.cancel()
@@ -340,7 +373,12 @@ class Speaker:
                     next_sentence = self.queue.get_nowait() if epoch == self._epoch else None
                 except asyncio.QueueEmpty:
                     next_sentence = None
-                if next_sentence is not None:
+                if isinstance(next_sentence, (_Interjection, _Backchannel)):
+                    # Плеер успел заняться другим ответом. Не ставим реакцию за ним.
+                    if self._cue is next_sentence:
+                        self._cue = None
+                    self.queue.task_done()
+                elif next_sentence is not None:
                     self._prefetch_sentence = next_sentence
                     self._prefetch_epoch = epoch
                     self._prefetch_task = asyncio.create_task(self._synthesize(next_sentence, epoch))

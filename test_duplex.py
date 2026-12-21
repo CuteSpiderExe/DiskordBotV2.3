@@ -89,6 +89,160 @@ class DuplexTests(unittest.IsolatedAsyncioTestCase):
         author = SimpleNamespace(id=uid, bot=False, name=f'user{uid}', display_name=f'User {uid}')
         return SimpleNamespace(guild=self.guild, author=author, send=AsyncMock())
 
+    async def enable_banter(self):
+        await ari._join_channel(self.guild, self.channel, announce=False)
+        self.vc.channel.voice_states[3] = None
+        settings = patch.multiple(ari.config, BANTER_PAUSE_SEC=.025, BANTER_COOLDOWN_SEC=35)
+        settings.start()
+        self.addCleanup(settings.stop)
+        self.llm.generate_banter.return_value = 'Утро наступило прямо в редакторе персонажа!'
+        await ari.banter_cmd.callback(self.context(2))
+        return ari.banter_sessions[1]
+
+    async def test_banter_mode_uses_channel_members_and_preserves_live_owner(self):
+        for name in ('banter', 'listen', 'шутки'):
+            self.assertIs(self.command_bot.get_command(name), ari.banter_cmd)
+        await ari._join_channel(self.guild, self.channel, announce=False)
+        self.vc.channel.voice_states[3] = None
+        await ari.banter_cmd.callback(self.context(4))
+        self.assertNotIn(1, ari.banter_sessions)
+        await ari.live_cmd.callback(self.context(2))
+        await ari.banter_cmd.callback(self.context(3))
+        self.assertNotIn(1, ari.banter_sessions)
+        await ari.banter_cmd.callback(self.context(2))
+        self.assertIsNone(ari._live_owner(1))
+        ctx = self.context(3)
+        await ari.mode_cmd.callback(ctx)
+        self.assertIn('Banter', ctx.send.call_args.args[0])
+        await ari.normal_cmd.callback(ctx)
+        self.assertNotIn(1, ari.banter_sessions)
+        await ari.banter_cmd.callback(ctx)
+        self.guild.get_member = lambda uid: self.context(uid).author
+        await ari.live_cmd.callback(ctx, participant='user2')
+        self.assertNotIn(1, ari.banter_sessions)
+        self.assertEqual(ari._live_owner(1), 2)
+
+    async def test_banter_hears_distinct_people_and_preserves_explicit_wake_word(self):
+        await self.enable_banter()
+        lines = ['Всего на минутку.', 'А уже утро, я всё ещё выбираю причёску.']
+        self.stt.transcribe_pcm16.side_effect = [*lines, 'Вторая шутка подряд.', 'Ари, как дела?']
+        with patch.object(ari.config, 'REQUIRE_WAKE_WORD', False), patch('builtins.print') as log:
+            await ari.handle_utterance(1, 2, b'a')
+            await ari.handle_utterance(1, 3, b'b')
+            await wait_until(self.vc.is_playing)
+            self.llm.generate_banter.assert_called_once_with(
+                [(1, lines[0]), (2, lines[1])], language='Russian')
+            self.assertFalse(self.stt.transcribe_pcm16.call_args.kwargs['require_wake_word'])
+            self.llm.stream_sentences.assert_not_called()
+            self.llm.update_reply_language.assert_not_called()
+            self.llm.schedule_compression.assert_not_called()
+            self.assertNotIn(lines[1], str(log.call_args_list))
+            await ari.handle_utterance(1, 2, b'c')
+            await asyncio.sleep(.08)
+            self.llm.generate_banter.assert_called_once()
+            await ari.handle_utterance(1, 3, b'd')
+            await wait_until(lambda: self.tts.call_count == 2)
+            self.llm.stream_sentences.assert_called_once()
+            self.assertEqual(self.llm.stream_sentences.call_args.args[0], '3')
+            self.tts.assert_called_with('Новый ответ.')
+
+    async def test_no_banter_after_channel_move_or_mode_change(self):
+        session = await self.enable_banter()
+        await ari.handle_utterance(1, 2, b'a')  # explicit address
+        await wait_until(self.vc.is_playing)
+        await ari.speakers[1].interrupt()
+        await wait_until(lambda: not ari.speakers[1].busy)
+        self.stt.transcribe_pcm16.return_value = 'Я поставил себе будильник и уснул до ужина.'
+        await ari.handle_utterance(1, 2, b'b')
+        await ari.on_voice_state_update(SimpleNamespace(id=99, guild=self.guild),
+            SimpleNamespace(channel=self.vc.channel), SimpleNamespace(channel=SimpleNamespace(id=44)))
+        self.assertNotIn(1, ari.banter_sessions)
+        self.assertFalse(session._turns)
+        await asyncio.sleep(.08)
+        self.llm.generate_banter.assert_not_called()
+        self.tts.assert_called_once()
+
+    async def test_banter_discards_pending_stt_when_a_new_listener_arrives(self):
+        session = await self.enable_banter()
+        session.hear(2, 'Первая фраза.', 'Russian')
+        preview = self.loop.create_future()
+        pending = self.loop.create_task(ari.handle_utterance(1, 3, b'b', preview=preview))
+        await wait_until(lambda: ari.utterance_locks[1].locked())
+        self.vc.channel.voice_states[4] = None
+        await ari.on_voice_state_update(SimpleNamespace(id=4, guild=self.guild),
+            SimpleNamespace(channel=None), SimpleNamespace(channel=self.vc.channel))
+        preview.set_result(('Вот и всё, а я только начал играть.', .1, True))
+        await pending
+        await asyncio.sleep(.08)
+        self.assertFalse(session._turns)
+        self.assertFalse(ari.banter_sessions[1]._turns)
+        self.llm.generate_banter.assert_not_called()
+        self.tts.assert_not_called()
+
+    async def test_banter_retains_six_recent_turns_and_respects_channel_language(self):
+        session = await self.enable_banter()
+        self.llm.generate_banter.return_value = ''
+        with patch.dict(ari.conversation_languages, {1: 'Japanese'}), patch.object(session, 'HISTORY_SEC', .4):
+            lines = ['Раз', 'Два', 'Три', 'Да', 'Ну', 'Вот', 'Как', 'Приехали!']
+            self.stt.transcribe_pcm16.side_effect = lines
+            for i in range(len(lines)):
+                await ari.handle_utterance(1, 2 + i % 2, b'a')
+            await wait_until(lambda: self.llm.generate_banter.called)
+            self.llm.generate_banter.assert_called_once_with(
+                [(1 + i % 2, line) for i, line in enumerate(lines[-6:])], language='Japanese')
+            self.tts.assert_not_called()
+            await wait_until(lambda: not session._turns)
+
+    async def test_explicit_song_takes_priority_over_a_pending_joke(self):
+        await self.enable_banter()
+        self.stt.transcribe_pcm16.return_value = 'Целый вечер играл и наконец закончил обучение.'
+        self.llm.generate_idle_chatter.return_value = 'Тра-ля-ля!'
+        with patch.object(ari.config, 'TTS_ENGINE', 'qwen'):
+            await ari.handle_utterance(1, 2, b'a')
+            await ari.sing_cmd.callback(self.context(2))
+            await wait_until(self.vc.is_playing)
+            self.tts.assert_called_once_with('Тра-ля-ля!')
+            self.llm.generate_banter.assert_not_called()
+
+    async def test_banter_drops_late_model_reply_as_soon_as_speech_resumes(self):
+        await self.enable_banter()
+        self.stt.transcribe_pcm16.return_value = 'Целый вечер играл и наконец закончил обучение.'
+        started, release = threading.Event(), threading.Event()
+        def slow(*args, **kwargs):
+            started.set()
+            release.wait(2)
+            return 'Очень поздняя шутка!'
+        self.llm.generate_banter.side_effect = slow
+        try:
+            await ari.handle_utterance(1, 2, b'a')
+            self.assertTrue(await asyncio.to_thread(started.wait, 1))
+            with patch.object(ari.config, 'SILENCE_LIMIT_SEC', 1):
+                await asyncio.to_thread(send_pcm, self.vc, self.phrase)
+                await wait_until(lambda: ari.voice_sinks[1].quiet_token() is None)
+                release.set()
+                await asyncio.sleep(.1)
+                self.tts.assert_not_called()
+        finally:
+            release.set()
+
+    async def test_banter_can_be_cancelled_during_synthesis_without_stopping_capture(self):
+        await self.enable_banter()
+        started, cancelled = threading.Event(), threading.Event()
+        def slow(*args, **kwargs):
+            started.set()
+            if ari.request_control.current.get().cancelled.wait(2):
+                cancelled.set()
+            return self.phrase
+        self.tts.side_effect = slow
+        self.stt.transcribe_pcm16.return_value = 'Целый вечер играл и наконец закончил обучение.'
+        await ari.handle_utterance(1, 2, b'a')
+        self.assertTrue(await asyncio.to_thread(started.wait, 1))
+        await ari.normal_cmd.callback(self.context(3))
+        self.assertTrue(await asyncio.to_thread(cancelled.wait, 1))
+        await wait_until(lambda: not ari.speakers[1].busy)
+        self.assertFalse(self.vc.is_playing())
+        self.assertTrue(self.vc.is_recording())
+
     async def test_live_target_by_name_and_mention_through_chat(self):
         await ari._join_channel(self.guild, self.channel, announce=False)
         self.vc.channel.voice_states[3] = None

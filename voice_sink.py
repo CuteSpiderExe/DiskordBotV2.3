@@ -55,11 +55,19 @@ class VoiceSink(discord.sinks.Sink):
         self._speech_bytes = defaultdict(int)
         self.buffers: dict[int, list[bytes]] = defaultdict(list)
         self._last_frame_ts: dict[int, float] = {}
+        self._speech_count = 0
         self._silence_ms: dict[int, int] = {}
         self.speaking: dict[int, bool] = defaultdict(bool)
         self._watchdog_task = loop.create_task(self._silence_watchdog())
 
     # --- Приём пакетов ---
+
+    def quiet_token(self):
+        """Одна пауза имеет один номер, даже если новую фразу ещё не распознали."""
+        with self._lock:
+            if self.finished or self._last_frame_ts:
+                return None
+            return self._speech_count
 
     def start_recording(self, vc):
         """Выполняется в потоке. Выход из канала может опередить start_recording."""
@@ -131,6 +139,7 @@ class VoiceSink(discord.sinks.Sink):
             if playing:
                 self._overlap.add(uid)
             if not self.speaking[uid]:
+                self._speech_count += 1
                 self.buffers[uid].extend(self._preroll[uid])
                 self._preroll[uid].clear()
             self._silence_ms[uid] = 0
