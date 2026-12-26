@@ -65,6 +65,21 @@ def append(key: str, role: str, content: str):
 
 
 @_synchronized
+def save_turn(key: str, user_text: str, answer: str):
+    """Не оставляем половину диалога при отмене запроса или ошибке записи."""
+    if not user_text.strip() or not answer.strip():
+        return
+    recent = _entry(key)["recent"]
+    recent.extend(({"role": "user", "content": user_text},
+                   {"role": "assistant", "content": answer}))
+    try:
+        save()
+    except Exception:
+        del recent[-2:]
+        raise
+
+
+@_synchronized
 def set_name(key: str, name: str):
     if name:
         _entry(key)["name"] = name
@@ -83,8 +98,12 @@ def needs_compression(key: str) -> bool:
 @_synchronized
 def old_messages(key: str) -> list:
     recent = entry(key)["recent"]
-    keep = max(0, config.SHORT_HISTORY_LEN)
-    return recent[:-keep] if keep else recent
+    cut = max(0, len(recent) - max(0, config.SHORT_HISTORY_LEN))
+    # Нечётная настройка или незавершённые реплики из старого файла памяти.
+    if (0 < cut < len(recent) and recent[cut]["role"] == "assistant"
+            and recent[cut - 1]["role"] == "user"):
+        cut -= 1
+    return recent[:cut]
 
 
 @_synchronized

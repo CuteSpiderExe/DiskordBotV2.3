@@ -52,6 +52,124 @@ class MemoryTests(unittest.TestCase):
         self.assertIsNone(self.llm._turn_end('Я вчера видела очень старый дом на ул. Мира.'))
         self.assertIsNone(self.llm._turn_end('Она прошептала мне прямо на ухо «Не бойся! Я рядом'))
 
+    def test_opening_question_does_not_cut_off_the_answer(self):
+        for question, intro, answer in [
+                ('Сколько будет дважды два?', 'А ты знаешь, сколько будет дважды два?', ' Четыре.'),
+                ('Ари, как дела?', 'Как дела?', ' Всё отлично!')]:
+            with self.subTest(question=question):
+                self.client.chat.return_value = iter([
+                    {'message': {'content': intro}}, {'message': {'content': answer}},
+                    {'message': {'content': ' А вот ещё лишнее.'}}])
+                spoken = ' '.join(self.llm.stream_sentences('b', question))
+                self.assertEqual(spoken, intro + answer)
+                self.assertEqual(self.memory.entry('b')['recent'][-1]['content'], spoken)
+
+    def test_counterquestion_retried_once_with_same_context_and_no_actions(self):
+        for voice in (True, False):
+            with self.subTest(voice=voice), patch.object(self.llm, 'schedule_compression'):
+                key = str(voice)
+                self.memory.save_turn(key, 'Казань или Сочи?', 'Я выбрала Сочи.')
+                question = 'А почему именно туда?'
+                draft = {'message': {'content': '[amused] А ты как думаешь?'}}
+                answer = 'В Сочи я смогу искупаться в море.'
+                self.client.chat.reset_mock()
+                self.client.chat.side_effect = [
+                    iter([draft]) if voice else draft, {'message': {'content': answer}}]
+                if voice:
+                    self.assertEqual(list(self.llm.stream_sentences(key, question)), [answer])
+                else:
+                    self.assertEqual(self.llm.ask(key, question), answer)
+                first, retry = [c.kwargs for c in self.client.chat.call_args_list]
+                self.assertIn(self.llm.FOCUS_REMINDER, first['messages'][0]['content'])
+                self.assertEqual(retry['tools'], [])
+                self.assertFalse(retry['think'])
+                self.assertEqual(first['messages'][1:], retry['messages'][1:])
+                self.assertEqual(retry['messages'][1:], self.memory.entry(key)['recent'][:-1])
+                self.assertEqual(self.memory.entry(key)['recent'][-1]['content'], answer)
+
+    def test_question_requested_and_real_clarification_are_possible(self):
+        self.client.chat.side_effect = [
+            iter([{'message': {'content': 'Какую планету ты выберешь?'}}]),
+            {'message': {'content': 'На какую дату?'}},
+            {'message': {'content': 'На какой день нужна поездка?'}}]
+        self.assertEqual(list(self.llm.stream_sentences('b', 'Можешь задать мне вопрос про космос?')),
+                         ['Какую планету ты выберешь?'])
+        self.assertEqual(self.client.chat.call_count, 1)
+        self.assertEqual(self.llm.ask('c', 'Какой билет дешевле?'), 'На какой день нужна поездка?')
+        self.assertEqual(self.client.chat.call_count, 3)
+
+    def test_short_answer_to_clarification_resumes_original_task(self):
+        self.memory.save_turn('b', 'Посоветуй фильм.', 'Какой жанр?')
+        self.client.chat.side_effect = [
+            iter([{'message': {'content': 'Какой жанр?'}}]),
+            {'message': {'content': 'Посмотри комедию День сурка.'}}]
+        self.assertEqual(list(self.llm.stream_sentences('b', 'Комедию.')),
+                         ['Посмотри комедию День сурка.'])
+        self.assertEqual([m['content'] for m in self.client.chat.call_args.kwargs['messages'][1:]],
+                         ['Посоветуй фильм.', 'Какой жанр?', 'Комедию.'])
+
+    def test_reply_to_earlier_topic_keeps_reference_out_of_saved_user_text(self):
+        self.memory.save_turn('b', 'Сколько будет дважды два?', 'Четыре.')
+        self.client.chat.return_value = {'message': {'content': 'В поезде можно поспать.'}}
+        with patch.object(self.llm, 'schedule_compression'):
+            self.llm.ask('b', 'А почему?', reply_to='Я выбрала поезд.')
+        messages = self.client.chat.call_args.kwargs['messages']
+        self.assertIn('Я выбрала поезд.', messages[-1]['content'])
+        self.assertTrue(messages[-1]['content'].endswith('А почему?'))
+        self.assertEqual(self.memory.entry('b')['recent'][-2]['content'], 'А почему?')
+
+    def test_retry_failure_preserves_clarification_without_a_third_attempt(self):
+        self.client.chat.side_effect = [
+            {'message': {'content': 'Хм… А какой город?'}}, RuntimeError('offline')]
+        self.assertEqual(self.llm.ask('b', 'Я же спросил, куда пойти вечером?'),
+                         'Хм… А какой город?')
+        self.assertEqual(self.client.chat.call_count, 2)
+        self.assertEqual(len(self.memory.entry('b')['recent']), 2)
+
+    def test_accepting_an_offer_keeps_the_story_and_the_actual_user_turn(self):
+        story = 'Ива заблудилась в лесу и заметила под деревом ключ. Он открыл калитку. За ней был дом.'
+        for accept in ('Да.', 'Ари, давай!', 'Ну давай, пожалуйста.'):
+            with self.subTest(accept=accept):
+                self.memory.save_turn(accept, 'Про кого история?', 'Про лису Иву. Рассказать?')
+                self.client.chat.return_value = iter([{'message': {'content': story}}])
+                self.assertEqual(list(self.llm.stream_sentences(accept, accept)), [story])
+                messages = self.client.chat.call_args.kwargs['messages']
+                self.assertIn(self.llm._ACCEPTED_OFFER, messages[0]['content'])
+                self.assertEqual(messages[1:], self.memory.entry(accept)['recent'][:-1])
+                self.assertEqual(messages[-1]['content'], accept)
+
+    def test_unfinished_text_reply_is_replaced_instead_of_being_remembered(self):
+        self.client.chat.side_effect = [
+            {'message': {'content': 'Я думаю, что сей'}, 'done_reason': 'length'},
+            {'message': {'content': 'В Сочи.'}, 'done_reason': 'stop'}]
+        self.assertEqual(self.llm.ask('b', 'Куда поедем?'), 'В Сочи.')
+        self.assertEqual([m['content'] for m in self.memory.entry('b')['recent']],
+                         ['Куда поедем?', 'В Сочи.'])
+        self.assertFalse(self.client.chat.call_args.kwargs['think'])
+
+    def test_voice_history_matches_whole_reply_without_repeating_tool_calls(self):
+        first = {'message': {'content': 'Сейчас.', 'tool_calls': [
+            {'function': {'name': 'play_soundboard_sound', 'arguments': {'sound_name': 'смех'}}}]}}
+        self.client.chat.side_effect = [
+            iter([first]), iter([{'message': {'content': 'Слышно?'}}])]
+        with patch.object(self.llm.discord_tools, 'dispatch', create=True, return_value='OK') as dispatch:
+            answer = ' '.join(self.llm.stream_sentences('b', 'Ари, включи звук смеха'))
+            dispatch.assert_called_once_with('play_soundboard_sound', {'sound_name': 'смех'})
+        self.assertEqual(answer, 'Сейчас. Слышно?')
+        self.assertEqual(self.memory.entry('b')['recent'][-1]['content'], answer)
+        self.assertEqual(self.client.chat.call_count, 2)
+
+    def test_legacy_incomplete_turns_are_skipped_without_editing_the_file(self):
+        for role, content in [('assistant', 'Оборвано.'), ('user', 'Таймаут'),
+                              ('user', 'Вопрос'), ('assistant', 'Ответ'),
+                              ('user', 'Отмена'), ('assistant', '')]:
+            self.memory.append('b', role, content)
+        self.memory.save()
+        before = Path(self.cfg.MEMORY_FILE).read_bytes()
+        messages = self.llm._dialogue_messages('b', 'Дальше', True, '', '', tools=False)
+        self.assertEqual([m['content'] for m in messages[1:]], ['Вопрос', 'Ответ', 'Дальше'])
+        self.assertEqual(Path(self.cfg.MEMORY_FILE).read_bytes(), before)
+
     def test_detailed_requests_are_never_shortened_to_a_conversational_turn(self):
         full = 'Сначала мы долго искали дорогу домой в темноте. Вдруг появился маяк. Мы спаслись!'
         self.client.chat.side_effect = lambda **kwargs: iter([{'message': {'content': full}}])
@@ -172,6 +290,118 @@ class MemoryTests(unittest.TestCase):
         self.modules.stop()
         self.tmp.cleanup()
 
+    def test_voice_and_text_share_complete_turns_before_and_after_compression(self):
+        self.cfg.SHORT_HISTORY_LEN = 2
+        self.cfg.SUMMARIZE_AFTER = 6
+        summary = 'Кот собеседника Барсик любит рыбу.'
+        dialogue = [
+            ('Моего кота зовут Барсик.', 'Запомнила.'),
+            ('Он любит рыбу.', 'Барсик любит рыбу.'),
+            ('А как его зовут?', 'Его зовут Барсик.'),
+            ('А что он любит?', 'Рыбу.'),
+        ]
+        for first_voice in (False, True):
+            key = 'voice-first' if first_voice else 'text-first'
+            history = []
+            # Run compression synchronously between the third and fourth turns.
+            with self.subTest(key=key), patch.object(self.llm, 'schedule_compression'):
+                for i, (question, answer) in enumerate(dialogue):
+                    voice = first_voice if i % 2 == 0 else not first_voice
+                    reply = {'message': {'content': answer}, 'done_reason': 'stop'}
+                    self.client.chat.return_value = iter([reply]) if voice else reply
+                    if voice:
+                        self.assertEqual(list(self.llm.stream_sentences(key, question)), [answer])
+                    else:
+                        self.assertEqual(self.llm.ask(key, question), answer)
+                    messages = self.client.chat.call_args.kwargs['messages']
+                    self.assertEqual(messages[0]['role'], 'system')
+                    if i == 3:
+                        self.assertIn(summary, messages[0]['content'])
+                    history.append({'role': 'user', 'content': question})
+                    self.assertEqual(messages[1:], history)
+                    history.append({'role': 'assistant', 'content': answer})
+                    self.assertEqual(self.memory.entry(key)['recent'], history)
+                    if i == 2:
+                        self.client.chat.return_value = {'message': {'content': summary}}
+                        self.llm.compress_history(key)
+                        self.memory.append(key, 'user', 'Не записано на диск')
+                        self.memory.load()
+                        history = history[-2:]
+                        saved = self.memory.entry(key)
+                        self.assertEqual(saved['summary'], summary)
+                        self.assertEqual(saved['recent'], history)
+
+    def test_odd_history_limit_keeps_whole_pairs(self):
+        self.cfg.SHORT_HISTORY_LEN = 3
+        self.cfg.SUMMARIZE_AFTER = 6
+        for i in range(3):
+            self.memory.append('b', 'user', f'Вопрос {i}')
+            self.memory.append('b', 'assistant', f'Ответ {i}')
+        history = self.memory.entry('b')['recent']
+        self.assertEqual(self.memory.old_messages('b'), history[:2])
+        self.client.chat.return_value = {'message': {'content': 'Обсудили первый вопрос.'}}
+        self.llm.compress_history('b')
+        self.assertEqual(self.memory.entry('b')['recent'], history[2:])
+
+    def test_failed_and_cancelled_requests_leave_no_orphan_questions(self):
+        self.memory.append('b', 'user', 'Запомни число 17.')
+        self.memory.append('b', 'assistant', 'Запомнила.')
+        before = self.memory.entry('b')
+
+        def late_reply(**kwargs):
+            request_control.current.get().cancel()
+            reply = {'message': {'content': 'Запоздалый ответ.'}}
+            return iter([reply]) if kwargs.get('stream') else reply
+
+        for voice in (False, True):
+            for cancelled in (False, True):
+                with self.subTest(voice=voice, cancelled=cancelled):
+                    self.client.chat.side_effect = late_reply if cancelled else RuntimeError('offline')
+                    token = request_control.current.set(request_control.Request())
+                    try:
+                        with self.assertRaises(request_control.RequestCancelled if cancelled else RuntimeError):
+                            if voice:
+                                list(self.llm.stream_sentences('b', 'Какое число?'))
+                            else:
+                                self.llm.ask('b', 'Какое число?')
+                    finally:
+                        request_control.current.reset(token)
+                    self.assertEqual(self.memory.entry('b'), before)
+
+    def test_japanese_translation_while_already_speaking_japanese(self):
+        self.llm.set_reply_language('b', 'Japanese')
+        self.client.chat.return_value = iter([{'message': {'content': 'おはよう。'}}])
+        question = 'Ари, скажи доброе утро по-японски'
+        self.assertEqual(list(self.llm.stream_sentences('b', question)), ['おはよう。'])
+        messages = self.client.chat.call_args.kwargs['messages']
+        self.assertEqual(messages[1:], [{'role': 'user', 'content': 'доброе утро'}])
+        self.assertEqual(self.memory.entry('b')['recent'], [
+            {'role': 'user', 'content': question},
+            {'role': 'assistant', 'content': 'おはよう。'},
+        ])
+
+    def test_language_switch_and_repair_keep_previous_turns(self):
+        self.cfg.SUMMARIZE_AFTER = 6
+        self.memory.append('b', 'user', 'Выбери цвет для машины.')
+        self.memory.append('b', 'assistant', 'Я бы выбрала синий.')
+        self.memory.append('b', 'user', 'А для крыши?')
+        self.memory.append('b', 'assistant', 'Для крыши белый.')
+        history = self.memory.entry('b')['recent']
+        self.llm.update_reply_language('b', 'Ари, говори по-японски')
+        question = 'Какие цвета ты выбрала?'
+        self.client.chat.side_effect = [
+            iter([{'message': {'content': 'Синий и белый.'}}]),
+            iter([{'message': {'content': '青と白です。'}}]),
+        ]
+        with patch.object(self.llm, 'schedule_compression'):
+            self.assertEqual(list(self.llm.stream_sentences('b', question)), ['青と白です。'])
+        self.assertEqual(self.client.chat.call_count, 2)
+        history.append({'role': 'user', 'content': question})
+        for call in self.client.chat.call_args_list:
+            self.assertEqual(call.kwargs['messages'][1:], history)
+        history.append({'role': 'assistant', 'content': '青と白です。'})
+        self.assertEqual(self.memory.entry('b')['recent'], history)
+
     def test_failed_compression_preserves_history(self):
         before = self.memory.entry('a')
         self.client.chat.side_effect = RuntimeError('offline')
@@ -199,6 +429,16 @@ class MemoryTests(unittest.TestCase):
             with self.assertRaises(OSError): self.memory.save()
         self.assertEqual(Path(self.cfg.MEMORY_FILE).read_bytes(), before)
         self.assertEqual(list(Path(self.tmp.name).glob('*.tmp')), [])
+
+    def test_failed_turn_save_rolls_back_both_messages(self):
+        self.memory.save_turn('b', 'Первый вопрос', 'Первый ответ')
+        before = self.memory.entry('b')
+        with patch.object(self.memory.os, 'replace', side_effect=OSError('locked')):
+            with self.assertRaises(OSError):
+                self.memory.save_turn('b', 'Второй вопрос', 'Второй ответ')
+        self.assertEqual(self.memory.entry('b'), before)
+        self.memory.load()
+        self.assertEqual(self.memory.entry('b'), before)
 
     def test_concurrent_writes_and_snapshot(self):
         def write(i):
@@ -295,6 +535,7 @@ class MemoryTests(unittest.TestCase):
             self.assertIsNone(self.llm._japanese_translation_phrase(request))
 
     def test_repeated_token_limit_has_bounded_retry_and_no_fragment(self):
+        before = self.memory.entry('a')
         self.client.chat.side_effect = [iter([
             {'message': {'content': 'Обрезанный фрагмент'}},
             {'done_reason': 'length'}]) for _ in range(2)]
@@ -303,6 +544,7 @@ class MemoryTests(unittest.TestCase):
         self.assertNotIn('Обрезанный', answer)
         self.assertIn('Попробуй спросить ещё раз.', answer)
         self.assertEqual(self.client.chat.call_count, 2)
+        self.assertEqual(self.memory.entry('a'), before)
 
     def test_cancelled_compression_does_not_remove_messages(self):
         before=self.memory.entry('a')

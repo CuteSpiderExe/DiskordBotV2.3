@@ -136,12 +136,27 @@ async def on_ready():
         print("[voice] Вход в голосовой канал только по команде ari!join.")
 
 
+def _reply_to_ari(message: discord.Message) -> str:
+    """Цитата из этого же канала, без загрузки переписки через Discord API."""
+    if getattr(message, "type", None) is not discord.MessageType.reply or message.content.startswith("ari!"):
+        return ""
+    ref = message.reference
+    if not ref or ref.type is discord.MessageReferenceType.forward or ref.channel_id != message.channel.id:
+        return ""
+    target = ref.resolved or ref.cached_message
+    if (isinstance(target, discord.Message) and target.id == ref.message_id
+            and target.channel.id == message.channel.id and target.author.id == bot.user.id):
+        return target.content.strip()
+    return ""
+
+
 @bot.event
 async def on_message(message: discord.Message):
     if message.author.bot:
         return
-    if bot.user in message.mentions and not re.match(r"^ari!live(?:\s|$)", message.content):
-        content = message.content.replace(f"<@{bot.user.id}>", "").strip()
+    reply_to = _reply_to_ari(message)
+    if (reply_to or bot.user in message.mentions) and not re.match(r"^ari!live(?:\s|$)", message.content):
+        content = re.sub(rf"<@!?{bot.user.id}>", "", message.content).strip()
         if content:
             status = _voice_status_text(message.author if isinstance(message.author, discord.Member) else None)
             discord_tools.bind(
@@ -155,7 +170,8 @@ async def on_message(message: discord.Message):
             )
             async with message.channel.typing():
                 answer = await asyncio.to_thread(
-                    llm.ask, str(message.author.id), content, False, status, message.author.display_name
+                    llm.ask, str(message.author.id), content, False, status, message.author.display_name,
+                    reply_to=reply_to,
                 )
             await message.channel.send(answer)
     await bot.process_commands(message)

@@ -7,7 +7,7 @@ import threading
 import time
 import unittest
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, Mock, patch
+from unittest.mock import AsyncMock, MagicMock, Mock, patch
 
 import discord
 from discord.voice import VoiceClient
@@ -242,6 +242,62 @@ class DuplexTests(unittest.IsolatedAsyncioTestCase):
         await wait_until(lambda: not ari.speakers[1].busy)
         self.assertFalse(self.vc.is_playing())
         self.assertTrue(self.vc.is_recording())
+
+    def chat_reply(self):
+        ari.bot.process_commands = AsyncMock()
+        channel = SimpleNamespace(id=10, typing=MagicMock(), send=AsyncMock())
+        ref = discord.MessageReference(message_id=42, channel_id=channel.id)
+        ref.resolved = Mock(spec=discord.Message, id=42, channel=channel, author=ari.bot.user,
+                            content='Я выбрала поезд.')
+        return SimpleNamespace(guild=self.guild, author=self.context(2).author, channel=channel,
+                               mentions=[], content='А почему?', type=discord.MessageType.reply, reference=ref)
+
+    async def test_reply_to_ari_without_ping_uses_current_authors_history(self):
+        self.llm.ask.return_value = 'Так быстрее.'
+        for cached in (False, True):
+            with self.subTest(cached=cached):
+                msg = self.chat_reply()
+                if cached:
+                    msg.reference._state = Mock(_get_message=Mock(return_value=msg.reference.resolved))
+                    msg.reference.resolved = None
+                await ari.on_message(msg)
+                self.llm.ask.assert_called_once_with('2', 'А почему?', False, '', 'User 2',
+                                                     reply_to='Я выбрала поезд.')
+                msg.channel.send.assert_awaited_once_with('Так быстрее.')
+                self.llm.ask.reset_mock()
+
+    async def test_only_direct_replies_to_ari_are_treated_as_chat(self):
+        for case in ('ordinary', 'forward', 'other_user', 'other_channel', 'missing', 'deleted', 'command'):
+            with self.subTest(case=case):
+                msg = self.chat_reply()
+                ref = msg.reference
+                if case == 'ordinary':
+                    msg.type, msg.reference = discord.MessageType.default, None
+                elif case == 'forward':
+                    ref.type = discord.MessageReferenceType.forward
+                elif case == 'other_user':
+                    ref.resolved.author = self.context(3).author
+                elif case == 'other_channel':
+                    ref.channel_id = 11
+                    ref.resolved.channel = SimpleNamespace(id=11)
+                elif case == 'missing':
+                    ref.resolved = None
+                elif case == 'deleted':
+                    ref.resolved = discord.DeletedReferencedMessage(ref)
+                elif case == 'command':
+                    msg.content = 'ari!mode'
+                await ari.on_message(msg)
+                self.llm.ask.assert_not_called()
+                msg.channel.send.assert_not_awaited()
+                ari.bot.process_commands.assert_awaited_once_with(msg)
+
+    async def test_text_mentions_strip_both_discord_spellings(self):
+        msg = self.chat_reply()
+        msg.type, msg.reference = discord.MessageType.default, None
+        msg.mentions = [ari.bot.user]
+        msg.content = '<@!99> А что с <@3>? <@99>'
+        await ari.on_message(msg)
+        self.llm.ask.assert_called_once_with('2', 'А что с <@3>?', False, '', 'User 2', reply_to='')
 
     async def test_live_target_by_name_and_mention_through_chat(self):
         await ari._join_channel(self.guild, self.channel, announce=False)
