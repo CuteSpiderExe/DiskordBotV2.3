@@ -13,6 +13,8 @@ def strip_html_markup(text: str) -> str:
 
 STYLE_INSTRUCTIONS = {
     "normal": "Speak naturally and conversationally in Russian, with clear pronunciation and natural pauses.",
+    "listening": "Speak fluent Russian at a brisk conversational pace. Sound relaxed, "
+                 "warm and attentive. Say the words clearly and briefly.",
     "whisper": "Whisper in Russian throughout, very softly, breathily and conspiratorially.",
     "amused": "Speak in Russian playfully while smiling, with a brief soft natural chuckle.",
     "sigh": "Give a soft audible sigh, then speak in Russian with affectionate resignation.",
@@ -48,7 +50,7 @@ def emotion_request(text: str):
         if re.fullmatch(command, text, re.I):
             return style, None
     match = re.fullmatch(
-        r"(?:скажи|произнеси)\s+(ш[её]потом|со\s+смехом|со\s+вздохом|радостно|грустно|обычно)"
+        r"(?:скажи|произнеси),?\s+(ш[её]потом|со\s+смехом|со\s+вздохом|радостно|грустно|обычно)"
         r"[\s,:—-]+(.+)", text, re.I)
     if match:
         styles = {"шепотом": "whisper", "шёпотом": "whisper", "со смехом": "amused",
@@ -59,6 +61,10 @@ def emotion_request(text: str):
 
 def emotion_reaction(style: str, language: str) -> str:
     return f"[{style}] " + _REACTION_TEXT[language][style]
+
+
+def is_fixed_reaction(text, style):
+    return isinstance(style, str) and any(phrases.get(style) == text for phrases in _REACTION_TEXT.values())
 
 TOOL_MARKUP_RE = re.compile(
     r"\b(?:function_call|tool_calls?)\b|<\|?(?:tool_call|function_call)\b|"

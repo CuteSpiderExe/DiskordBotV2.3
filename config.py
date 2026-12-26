@@ -62,12 +62,19 @@ OLLAMA_TIMEOUT_SEC = float(os.getenv("OLLAMA_TIMEOUT_SEC", "45"))
 # --- STT (faster-whisper) ---
 WHISPER_MODEL_SIZE = os.getenv("WHISPER_MODEL_SIZE", "small")
 WHISPER_CPU_THREADS = int(os.getenv("WHISPER_CPU_THREADS", "8"))
+WHISPER_DEVICE = os.getenv("WHISPER_DEVICE", "auto").lower()
+WHISPER_CUDA_LIB = _path(os.getenv("WHISPER_CUDA_LIB", "qwen_tts_trial/env/Lib/site-packages/torch/lib"))
+WHISPER_BEAM_SIZE = max(1, int(os.getenv("WHISPER_BEAM_SIZE", "5")))
+WHISPER_FAST_MAX_SEC = max(0.0, float(os.getenv("WHISPER_FAST_MAX_SEC", "8")))
+WHISPER_PREFETCH_SEC = max(0.0, float(os.getenv("WHISPER_PREFETCH_SEC", "0.35")))
+WHISPER_HOTWORDS = os.getenv("WHISPER_HOTWORDS", "Ари, шёпотом, спой")
 
 # --- TTS ---
 TTS_ENGINE = os.getenv("TTS_ENGINE", "qwen").lower()
 
 # Qwen runs in the separate environment already used for the voice trials.
 QWEN_RUNTIME = os.getenv("QWEN_RUNTIME", "faster").lower()
+QWEN_STREAM_PLAYBACK = os.getenv("QWEN_STREAM_PLAYBACK", "true").lower() in {"1", "true", "yes", "on"}
 QWEN_PYTHON = _path(os.getenv("QWEN_PYTHON", "qwen_tts_trial/faster_env/Scripts/python.exe"))
 QWEN_MODEL_DIR = _path(os.getenv("QWEN_MODEL_DIR", "qwen_tts_trial/weights/custom"))
 QWEN_CACHE_DIR = _path(os.getenv("QWEN_CACHE_DIR", "qwen_tts_trial/cache"))
@@ -90,11 +97,17 @@ SUMMARIZE_AFTER = int(os.getenv("SUMMARIZE_AFTER", "24"))
 DISCORD_SAMPLE_RATE = 48000   # PCM, который отдаёт/принимает Discord (stereo 16-bit)
 VAD_SAMPLE_RATE = 16000       # webrtcvad поддерживает 8/16/32/48 кГц; Whisper любит 16k
 FRAME_MS = 20
+VOICE_FULL_DUPLEX = os.getenv("VOICE_FULL_DUPLEX", "true").lower() in {"1", "true", "yes", "on"}
+LIVE_BACKCHANNELS = os.getenv("LIVE_BACKCHANNELS", "true").lower() in {"1", "true", "yes", "on"}
+LIVE_BACKCHANNEL_MIN_SEC = float(os.getenv("LIVE_BACKCHANNEL_MIN_SEC", "4"))
+LIVE_BACKCHANNEL_INTERVAL_SEC = float(os.getenv("LIVE_BACKCHANNEL_INTERVAL_SEC", "10"))
+BANTER_COOLDOWN_SEC = max(0.0, float(os.getenv("BANTER_COOLDOWN_SEC", "35")))
+BANTER_PAUSE_SEC = max(0.0, float(os.getenv("BANTER_PAUSE_SEC", "0.4")))
 SILENCE_LIMIT_SEC = float(os.getenv("SILENCE_LIMIT_SEC", "0.8"))
+LIVE_SILENCE_SEC = max(0.0, float(os.getenv("LIVE_SILENCE_SEC", "0.55")))
 REQUIRE_WAKE_WORD = os.getenv("REQUIRE_WAKE_WORD", "false").lower() in {"1", "true", "yes", "on"}
-# Пока бот говорит, чужая речь распознаётся как обычная фраза (без мгновенного
-# барж-ина по VAD) — перебивает её только если в распознанном тексте есть
-# одно из этих слов (обращение по имени). Через запятую, регистр не важен.
+# При REQUIRE_WAKE_WORD проверяем обращение к Ари и во время её ответа.
+# Само срабатывание VAD не прерывает воспроизведение.
 WAKE_WORDS = [w.strip().lower() for w in os.getenv("WAKE_WORDS", "ари,ори,ария,эри").split(",") if w.strip()]
 # Сравнение по границам слова, а не по подстроке — иначе "ори" ложно
 # совпадает с середине слов вроде "истОРИю", "приОРИтет".

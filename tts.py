@@ -124,8 +124,12 @@ def warmup():
         backend.warmup()
 
 
-def synthesize_pcm(text: str) -> bytes:
-    """Текст -> сырой PCM 48kHz stereo 16-bit (готовый для discord.PCMAudio)."""
+def synthesize_listening(text: str) -> bytes:
+    return _synthesize(text, "listening")
+
+
+def synthesize_pcm(text: str, *, on_audio=None) -> bytes:
+    """Один запрос на весь текст. Если часть PCM уже передана, вернуть остаток."""
     text = strip_tool_markup(strip_html_markup(text))
     if speech_language(text) == "Japanese":
         text = japanese_only(text)
@@ -136,4 +140,6 @@ def synthesize_pcm(text: str) -> bytes:
     text = _clean_for_tts(text)
     if not text or not _HAS_LETTER_RE.search(text):
         return b""
+    if on_audio is not None and config.TTS_ENGINE == "qwen":
+        return backend.synthesize(text, style, on_audio=on_audio)
     return _synthesize(text, style)

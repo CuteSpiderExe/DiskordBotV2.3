@@ -9,10 +9,11 @@ import queue
 import subprocess
 import threading
 import time
+from collections import OrderedDict
 import request_control
 
 import config
-from voice_style import speech_language
+from voice_style import speech_language, is_fixed_reaction
 
 
 class QwenBackend:
@@ -20,6 +21,10 @@ class QwenBackend:
         self._lock = threading.Lock()
         self._process = None
         self._responses = None
+        self._cache = OrderedDict()
+        self._sequence = 0
+        self._can_cancel = False
+        self._can_stream = False
 
     @staticmethod
     def _read_output(stream, responses):
@@ -33,24 +38,40 @@ class QwenBackend:
             responses.put({"error": "Qwen worker exited; see qwen_tts.log"})
             stream.close()
 
-    def _receive(self):
+    def _receive(self, sequence=None, on_audio=None):
         deadline = time.monotonic() + config.QWEN_TIMEOUT_SEC
+        cancelling = False
         while True:
             try:
                 request_control.check()
             except request_control.RequestCancelled:
-                self.close()
-                raise
+                if sequence is None or not self._can_cancel:
+                    self.close()
+                    raise
+                if not cancelling:
+                    self._process.stdin.write(json.dumps({"cancel": sequence}) + "\n")
+                    self._process.stdin.flush()
+                    deadline = min(deadline, time.monotonic() + 3)
+                    cancelling = True
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 self.close()
                 raise TimeoutError("Qwen TTS timed out; worker terminated")
             try:
                 response = self._responses.get(timeout=min(.1, remaining))
-                request_control.check()
-                break
             except queue.Empty:
                 continue
+            # The lock covers the whole utterance. Even on cancellation drain
+            # all pending audio up to (and including) its terminal message.
+            if response.get("partial"):
+                if on_audio is None:
+                    raise RuntimeError("Unexpected audio from Qwen worker")
+                request = request_control.current.get()
+                if not cancelling and not (request and request.cancelled.is_set()):
+                    on_audio(base64.b64decode(response["pcm"], validate=True))
+                continue
+            request_control.check()
+            break
         if "error" in response:
             raise RuntimeError(response["error"])
         return response
@@ -75,7 +96,10 @@ class QwenBackend:
         threading.Thread(target=self._read_output,
             args=(self._process.stdout, self._responses), daemon=True).start()
         try:
-            if not self._receive().get("ready"):
+            hello = self._receive()
+            self._can_cancel = hello.get("cancel", False)
+            self._can_stream = hello.get("stream", False)
+            if not hello.get("ready"):
                 raise RuntimeError("Qwen worker did not initialize")
         except Exception:
             self.close()
@@ -85,15 +109,38 @@ class QwenBackend:
         with self._lock:
             self._start()
 
-    def synthesize(self, text, style="normal"):
+    def synthesize(self, text, style="normal", *, on_audio=None):
+        """Deliver early PCM to on_audio if supported. Return the remaining PCM."""
         with self._lock:
             request_control.check()
+            speaker = config.QWEN_SPEAKER
+            cache_key = (speaker, style, text) if is_fixed_reaction(text, style) else None
+            if cache_key and cache_key in self._cache:
+                self._cache.move_to_end(cache_key)
+                print("[tts cache] hit")
+                return self._cache[cache_key]
             self._start()
+            request_control.check()
+            stream = self._can_stream and on_audio is not None and not cache_key
+            self._sequence += 1
             try:
                 self._process.stdin.write(json.dumps({"text": text, "style": style,
-                    "speaker": config.QWEN_SPEAKER, "language": speech_language(text)}, ensure_ascii=False) + "\n")
+                    **({"id": self._sequence} if self._can_cancel else {}),
+                    **({"stream": True} if stream else {}),
+                    "speaker": speaker, "language": speech_language(text)}, ensure_ascii=False) + "\n")
                 self._process.stdin.flush()
-                return base64.b64decode(self._receive()["pcm"], validate=True)
+                response = self._receive(self._sequence, on_audio if stream else None)
+                if response.get("limit"):
+                    print(f"[tts limit] Достигнут предел Qwen, символов в тексте {len(text)}. "
+                          "Возможен обрыв аудио.")
+                pcm = base64.b64decode(response["pcm"], validate=True)
+                if cache_key and 19200 <= len(pcm) <= 192000 * 5:
+                    self._cache[cache_key] = pcm
+                    if len(self._cache) > 24:
+                        self._cache.popitem(last=False)
+                return pcm
+            except request_control.RequestCancelled:
+                raise
             except Exception:
                 self.close()
                 raise
