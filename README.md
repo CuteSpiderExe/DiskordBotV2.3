@@ -1,8 +1,14 @@
-# AriBotV7 — Discord AI-персонаж Ари (текст + голос)
+# AriBot — голосовой и текстовый бот для Discord
 
-Полностью локальный стек: Ollama (LLM) + faster-whisper (STT) + Qwen3-TTS CustomVoice
-(Ono_Anna) или Silero (TTS, на выбор). В интернет ходит только сам Discord (и разовая
-загрузка моделей). Ветка этой версии — `AriBotV7`.
+Ари ведёт диалог в чате и голосовых каналах Discord. Она распознаёт речь
+через faster-whisper, формирует ответы через Ollama и озвучивает их через
+Qwen3-TTS CustomVoice (Ono_Anna) или Silero. Все модели работают локально.
+Интернет нужен для подключения к Discord и первой загрузки моделей.
+
+Основная ветка — `AriBotV7`. В архиве доступны
+[версия 6](https://github.com/CuteSpiderExe/AriBot/tree/archive/v6),
+[версия 5](https://github.com/CuteSpiderExe/AriBot/tree/archive/v5)
+и [прежняя основная ветка](https://github.com/CuteSpiderExe/AriBot/tree/archive/main).
 
 ## Версия 7. Полный дуплекс в Discord
 
